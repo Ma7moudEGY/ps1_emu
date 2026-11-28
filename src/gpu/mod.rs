@@ -359,6 +359,7 @@ impl Gpu {
             positions,
             colors: [color; 3],
             semi_transparent,
+            gouraud: false,
         }));
     }
 
@@ -386,12 +387,14 @@ impl Gpu {
             positions: positions_1,
             colors: colors_1,
             semi_transparent,
+            gouraud: false,
         };
 
         let tri_2 = Triangle {
             positions: positions_2,
             colors: colors_2,
             semi_transparent,
+            gouraud: false,
         };
 
         self.pending_draws.push(PendingDraw::Triangle(tri_1));
@@ -453,12 +456,14 @@ impl Gpu {
             positions: positions_1,
             colors: colors_1,
             semi_transparent,
+            gouraud: true,
         };
 
         let tri_2 = Triangle {
             positions: positions_2,
             colors: colors_2,
             semi_transparent,
+            gouraud: true,
         };
 
         self.pending_draws.push(PendingDraw::Triangle(tri_1));
@@ -485,6 +490,7 @@ impl Gpu {
             positions,
             colors,
             semi_transparent,
+            gouraud: true,
         };
 
         self.pending_draws.push(PendingDraw::Triangle(tri));
@@ -843,9 +849,13 @@ impl Gpu {
                     b = (b * vb / 128).clamp(0, 255);
                 }
 
-                let color = ((r as u16 >> 3) & 0x1f)
+                let color = if !tri.texture.raw {
+                    self.to_15bit(r as i32, g as i32, b as i32, x, y)
+                } else {
+                    ((r as u16 >> 3) & 0x1f)
                     | (((g as u16 >> 3) & 0x1f) << 5)
-                    | (((b as u16 >> 3) & 0x1f) << 10);
+                    | (((b as u16 >> 3) & 0x1f) << 10)
+                };
 
                 let i = self.vram_index(x as u16, y as u16);
 
@@ -1015,9 +1025,7 @@ impl Gpu {
             let g = (line.colors[0].g as i32 * (denom - t) + line.colors[1].g as i32 * t) / denom;
             let b = (line.colors[0].b as i32 * (denom - t) + line.colors[1].b as i32 * t) / denom;
 
-            let color = (((r as u16) >> 3) & 0x1f)
-                | ((((g as u16) >> 3) & 0x1f) << 5)
-                | ((((b as u16) >> 3) & 0x1f) << 10);
+            let color = self.to_15bit(r as i32, g as i32, b as i32, x, y);
 
             let inside_vram = (0..1024).contains(&x) && (0..512).contains(&y);
             let inside_area = x >= self.drawing_area_left as i32
@@ -1400,9 +1408,13 @@ impl Gpu {
                     + tri.colors[2].b as i64 * w2 as i64)
                     / area as i64;
 
-                let color = (((r as u16 >> 3) & 0x1f)
+                let color = if tri.gouraud {
+                    self.to_15bit(r as i32, g as i32, b as i32, x, y)
+                } else {
+                    (((r as u16 >> 3) & 0x1f)   
                     | (((g as u16 >> 3) & 0x1f) << 5)
-                    | (((b as u16 >> 3) & 0x1f) << 10)) as u16;
+                    | (((b as u16 >> 3) & 0x1f) << 10)) as u16
+                };
 
                 let i = self.vram_index(x as u16, y as u16);
                 self.write_pixel(i, color, tri.semi_transparent, self.semi_transparency, 0);
@@ -1421,6 +1433,14 @@ impl Gpu {
             }
         }
         self.pending_draws.clear();
+    }
+
+    fn to_15bit(&self, r: i32, g: i32, b: i32, x: i32, y: i32) -> u16 {
+        let offset = if self.dithering { DITHER[(y & 3) as usize][(x & 3) as usize] } else { 0 };
+
+        let q = |c: i32| ((c + offset).clamp(0, 255) >> 3) as u16;
+
+        q(r) | (q(g) << 5) | (q(b) << 10)
     }
 }
 
@@ -1635,3 +1655,10 @@ struct TexturedTriangle {
     texture: TextureAttributes,
     semi_transparent: bool,
 }
+
+const DITHER: [[i32; 4]; 4] = [
+    [-4, 0, -3, 1],
+    [2, -2, 3, -1],
+    [-3, 1, -4, 0],
+    [3, -1, 2, -2],
+];
