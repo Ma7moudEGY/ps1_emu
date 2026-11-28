@@ -114,14 +114,49 @@ impl Gpu {
     pub fn render(&mut self, renderer: &mut Renderer) {
         self.flush();
 
+        let width = self.display_width();
+        let height = self.display_height();
+
+        if width == 0 || height == 0 {
+            self.pending_draws.clear();
+            return;
+        }
+
         renderer.display_vram(
             &self.vram,
             self.display_vram_x_start,
             self.display_vram_y_start,
-            1024,
-            512,
+            width,
+            height,
         );
         self.pending_draws.clear();
+    }
+
+    fn display_width(&self) -> u32 {
+        if self.display_horiz_end <= self.display_horiz_start {
+            return 0;
+        }
+
+        let ticks = (self.display_horiz_end - self.display_horiz_start) as u32;
+        let cycles = self.hres.cycles_per_pixel();
+        let width = (ticks / cycles + 2) & !3;
+        let max = 1024 - self.display_vram_x_start as u32;
+
+        width.clamp(1, max)
+    }
+
+    fn display_height(&self) -> u32 {
+        if self.display_line_end <= self.display_line_start {
+            return 0;
+        }
+
+        let mut height = (self.display_line_end - self.display_line_start) as u32;
+        if self.interlaced {
+            height *= 2;
+        }
+        let max = 512 - self.display_vram_y_start as u32;
+
+        height.clamp(1, max)
     }
 
     pub fn status(&self) -> u32 {
@@ -1052,8 +1087,8 @@ impl Gpu {
         };
 
         self.display_depth = match val & 0x10 != 0 {
-            false => DisplayDepth::D24Bits,
-            true => DisplayDepth::D15Bits,
+            true => DisplayDepth::D24Bits,
+            false => DisplayDepth::D15Bits,
         };
 
         self.interlaced = val & 0x20 != 0;
@@ -1074,13 +1109,13 @@ impl Gpu {
     }
 
     fn gp1_display_vram_start(&mut self, val: u32) {
-        self.display_vram_x_start = (val & 0x3fe) as u16;
+        self.display_vram_x_start = (val & 0x3ff) as u16;
         self.display_vram_y_start = ((val >> 10) & 0x1ff) as u16;
     }
 
     fn gp1_display_horizontal_range(&mut self, val: u32) {
         self.display_horiz_start = (val & 0xfff) as u16;
-        self.display_horiz_end = ((val >> 12) & 0x3ff) as u16;
+        self.display_horiz_end = ((val >> 12) & 0xfff) as u16;
     }
 
     fn gp1_display_vertical_range(&mut self, val: u32) {
@@ -1347,6 +1382,21 @@ impl HorizontalRes {
         let HorizontalRes(hr) = self;
 
         (hr as u32) << 16
+    }
+
+    fn cycles_per_pixel(self) -> u32 {
+        let HorizontalRes(hr) = self;
+
+        if hr & 1 != 0 {
+            7
+        } else {
+            match (hr >> 1) & 3 {
+                0 => 10,
+                1 => 8,
+                2 => 5,
+                _ => 4,
+            }
+        }
     }
 }
 

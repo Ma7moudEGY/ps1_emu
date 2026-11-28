@@ -1,4 +1,4 @@
-use std::{error::Error, num::NonZeroU32};
+use std::{cmp::min, error::Error, num::NonZeroU32, ops::Mul};
 
 use glow::HasContext;
 use glutin::{
@@ -36,7 +36,7 @@ impl Renderer {
     pub fn new(event_loop: &ActiveEventLoop) -> Result<Renderer, Box<dyn Error>> {
         let window_attr = Window::default_attributes()
             .with_title("PSX")
-            .with_inner_size(PhysicalSize::new(1024, 512));
+            .with_inner_size(PhysicalSize::new(1024, 768));
 
         let (window, gl_config) = DisplayBuilder::new()
             .with_window_attributes(Some(window_attr))
@@ -263,7 +263,25 @@ impl Renderer {
             rgba[o + 3] = 255;
         }
 
+        let size = self.window.inner_size();
+
         unsafe {
+            self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+
+            if w == 0 || h == 0 {
+                self.present();
+                return;
+            }
+
+            let scale = (size.width as f32 / w as f32).min(size.height as f32 / h as f32);
+            let vp_w = ((w as f32 * scale).round() as i32).max(1);
+            let vp_h = ((h as f32 * scale).round() as i32).max(1);
+            let vp_x = (size.width as i32 - vp_w) / 2;
+            let vp_y = (size.height as i32 - vp_h) / 2;
+
+            self.gl.viewport(vp_x, vp_y, vp_w, vp_h);
+
             self.gl
                 .bind_texture(glow::TEXTURE_2D, Some(self.vram_texture));
             self.gl.tex_sub_image_2d(
