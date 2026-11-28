@@ -401,4 +401,5 @@ impl Position {
 pub struct Triangle {
     pub positions: [Position; 3],
     pub colors: [Color; 3],
+    pub semi_transparent: bool,
 }

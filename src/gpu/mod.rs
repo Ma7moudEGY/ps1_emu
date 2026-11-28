@@ -207,23 +207,34 @@ impl Gpu {
                 0x00 => (1, Gpu::gp0_nop as fn(&mut Gpu)),
                 0x01 => (1, Gpu::gp0_clear_cache as fn(&mut Gpu)),
                 0x02 => (3, Gpu::gp0_fill as fn(&mut Gpu)),
+                0x20 => (4, Gpu::gp0_triangle_mono as fn(&mut Gpu)),
+                0x22 => (4, Gpu::gp0_triangle_mono as fn(&mut Gpu)),
                 0x24 => (7, Gpu::gp0_triangle_texture_blend_opaque as fn(&mut Gpu)),
                 0x26 => (7, Gpu::gp0_triangle_texture_blend_opaque as fn(&mut Gpu)),
                 0x28 => (5, Gpu::gp0_quad_mono_opaque as fn(&mut Gpu)),
+                0x2a => (5, Gpu::gp0_quad_mono_opaque as fn(&mut Gpu)),
                 0x2c => (9, Gpu::gp0_quad_texture_blend_opaque as fn(&mut Gpu)),
                 0x2e => (9, Gpu::gp0_quad_texture_blend_opaque as fn(&mut Gpu)),
                 0x30 => (6, Gpu::gp0_triangle_shaded_opaque as fn(&mut Gpu)),
+                0x32 => (6, Gpu::gp0_triangle_shaded_opaque as fn(&mut Gpu)),
                 0x34 => (9, Gpu::gp0_gouraud_texture_triangle as fn(&mut Gpu)),
                 0x36 => (9, Gpu::gp0_gouraud_texture_triangle as fn(&mut Gpu)),
                 0x38 => (8, Gpu::gp0_quad_shaded_opaque as fn(&mut Gpu)),
+                0x3a => (8, Gpu::gp0_quad_shaded_opaque as fn(&mut Gpu)),
                 0x3c => (12, Gpu::gp0_gouraud_texture_quad as fn(&mut Gpu)),
                 0x3e => (12, Gpu::gp0_gouraud_texture_quad as fn(&mut Gpu)),
                 0x40 => (3, Gpu::gp0_line_flat as fn(&mut Gpu)),
+                0x42 => (3, Gpu::gp0_line_flat as fn(&mut Gpu)),
                 0x50 => (4, Gpu::gp0_line_gouraud as fn(&mut Gpu)),
+                0x52 => (4, Gpu::gp0_line_gouraud as fn(&mut Gpu)),
                 0x60 => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x64 => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
                 0x68 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x6c => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
                 0x70 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x74 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
                 0x78 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x7c => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
                 0xa0 => (3, Gpu::gp0_image_load as fn(&mut Gpu)),
                 0xc0 => (3, Gpu::gp0_image_store as fn(&mut Gpu)),
                 0xe1 => (1, Gpu::gp0_draw_mode as fn(&mut Gpu)),
@@ -332,7 +343,28 @@ impl Gpu {
         self.preserve_masked_pixels = (val & 2) != 0;
     }
 
+    fn gp0_triangle_mono(&mut self) {
+        let semi_transparent = self.gp0_command[0] & (1 << 25) != 0;
+
+        let positions = [
+            Position::from_gp0(self.gp0_command[1]),
+            Position::from_gp0(self.gp0_command[2]),
+            Position::from_gp0(self.gp0_command[3]),
+        ]
+        .map(|p| self.apply_draw_offset(p));
+
+        let color = Color::from_gp0(self.gp0_command[0]);
+
+        self.pending_draws.push(PendingDraw::Triangle(Triangle {
+            positions,
+            colors: [color; 3],
+            semi_transparent,
+        }));
+    }
+
     fn gp0_quad_mono_opaque(&mut self) {
+        let semi_transparent = self.gp0_command[0] & (1 << 25) != 0;
+
         let positions_1 = [
             Position::from_gp0(self.gp0_command[1]),
             Position::from_gp0(self.gp0_command[2]),
@@ -353,11 +385,13 @@ impl Gpu {
         let tri_1 = Triangle {
             positions: positions_1,
             colors: colors_1,
+            semi_transparent,
         };
 
         let tri_2 = Triangle {
             positions: positions_2,
             colors: colors_2,
+            semi_transparent,
         };
 
         self.pending_draws.push(PendingDraw::Triangle(tri_1));
@@ -387,6 +421,8 @@ impl Gpu {
     }
 
     fn gp0_quad_shaded_opaque(&mut self) {
+        let semi_transparent = self.gp0_command[0] & (1 << 25) != 0;
+
         let positions_1 = [
             Position::from_gp0(self.gp0_command[1]),
             Position::from_gp0(self.gp0_command[3]),
@@ -416,11 +452,13 @@ impl Gpu {
         let tri_1 = Triangle {
             positions: positions_1,
             colors: colors_1,
+            semi_transparent,
         };
 
         let tri_2 = Triangle {
             positions: positions_2,
             colors: colors_2,
+            semi_transparent,
         };
 
         self.pending_draws.push(PendingDraw::Triangle(tri_1));
@@ -428,6 +466,8 @@ impl Gpu {
     }
 
     fn gp0_triangle_shaded_opaque(&mut self) {
+        let semi_transparent = self.gp0_command[0] & (1 << 25) != 0;
+
         let positions = [
             Position::from_gp0(self.gp0_command[1]),
             Position::from_gp0(self.gp0_command[3]),
@@ -441,7 +481,11 @@ impl Gpu {
             Color::from_gp0(self.gp0_command[4]),
         ];
 
-        let tri = Triangle { positions, colors };
+        let tri = Triangle {
+            positions,
+            colors,
+            semi_transparent,
+        };
 
         self.pending_draws.push(PendingDraw::Triangle(tri));
     }
@@ -742,8 +786,6 @@ impl Gpu {
         let v1 = tri.uvs[1].v as i64;
         let v2 = tri.uvs[2].v as i64;
 
-        let abr = tri.texture.abr;
-
         for y in min_y..=max_y {
             for x in min_x..=max_x {
                 let w0 = self.edge(p[1].0, p[1].1, p[2].0, p[2].1, x, y);
@@ -801,44 +843,19 @@ impl Gpu {
                     b = (b * vb / 128).clamp(0, 255);
                 }
 
-                let mut color = ((r as u16 >> 3) & 0x1f)
+                let color = ((r as u16 >> 3) & 0x1f)
                     | (((g as u16 >> 3) & 0x1f) << 5)
                     | (((b as u16 >> 3) & 0x1f) << 10);
 
                 let i = self.vram_index(x as u16, y as u16);
 
-                if self.preserve_masked_pixels && self.vram[i] & 0x8000 != 0 {
-                    continue;
-                }
-
-                if tri.semi_transparent && texel & 0x8000 != 0 {
-                    let dst = self.vram[i];
-                    let br = dst & 0x1f;
-                    let bg = (dst >> 5) & 0x1f;
-                    let bb = (dst >> 10) & 0x1f;
-                    let fr = color & 0x1f;
-                    let fg = (color >> 5) & 0x1f;
-                    let fb = (color >> 10) & 0x1f;
-
-                    let blend = |back: u16, front: u16| -> u16 {
-                        match abr {
-                            0 => (back + front) / 2,
-                            1 => (back + front).min(31),
-                            2 => back.saturating_sub(front),
-                            _ => (back + front / 4).min(31),
-                        }
-                    };
-
-                    color = blend(br, fr) | (blend(bg, fg) << 5) | (blend(bb, fb) << 10);
-                }
-
-                let mask = if self.force_set_mask_bit {
-                    0x8000
-                } else {
-                    texel & 0x8000
-                };
-
-                self.vram[i] = (color & 0x7fff) | mask;
+                self.write_pixel(
+                    i,
+                    color,
+                    tri.semi_transparent && texel & 0x8000 != 0,
+                    tri.texture.abr,
+                    texel & 0x8000,
+                );
             }
         }
     }
@@ -871,6 +888,8 @@ impl Gpu {
     }
 
     fn gp0_rectangle(&mut self) {
+        let semi_transparent = self.gp0_command[0] & (1 << 25) != 0;
+
         let cmd = self.gp0_command[0];
         let siz = (cmd >> 27) & 3;
         let pos = self.gp0_command[1];
@@ -893,8 +912,14 @@ impl Gpu {
             | (((cmd >> 19) & 0x1f) << 10)) as u16;
 
         if w > 0 && h > 0 {
-            self.pending_draws
-                .push(PendingDraw::Rect(Rect { x, y, w, h, color }));
+            self.pending_draws.push(PendingDraw::Rect(Rect {
+                x,
+                y,
+                w,
+                h,
+                color,
+                semi_transparent,
+            }));
         }
     }
 
@@ -915,15 +940,20 @@ impl Gpu {
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let i = self.vram_index(x as u16, y as u16);
-                if self.preserve_masked_pixels && self.vram[i] & 0x8000 != 0 {
-                    continue;
-                }
-                self.vram[i] = rect.color;
+                self.write_pixel(
+                    i,
+                    rect.color,
+                    rect.semi_transparent,
+                    self.semi_transparency,
+                    0,
+                );
             }
         }
     }
 
     fn gp0_line_flat(&mut self) {
+        let semi_transparent = self.gp0_command[0] & (1 << 25) != 0;
+
         let color = Color::from_gp0(self.gp0_command[0]);
 
         let pos0 = Position::from_gp0(self.gp0_command[1]);
@@ -938,10 +968,13 @@ impl Gpu {
             x1: pos1.x as i32,
             y1: pos1.y as i32,
             colors: [color, color],
+            semi_transparent,
         }));
     }
 
     fn gp0_line_gouraud(&mut self) {
+        let semi_transparent = self.gp0_command[0] & (1 << 25) != 0;
+
         let color0 = Color::from_gp0(self.gp0_command[0]);
 
         let pos0 = Position::from_gp0(self.gp0_command[1]);
@@ -958,6 +991,7 @@ impl Gpu {
             x1: pos1.x as i32,
             y1: pos1.y as i32,
             colors: [color0, color1],
+            semi_transparent,
         }));
     }
 
@@ -993,9 +1027,7 @@ impl Gpu {
 
             if inside_vram && inside_area {
                 let i = self.vram_index(x as u16, y as u16);
-                if !self.preserve_masked_pixels || self.vram[i] & 0x8000 == 0 {
-                    self.vram[i] = color;
-                }
+                self.write_pixel(i, color, line.semi_transparent, self.semi_transparency, 0);
             }
 
             if x == line.x1 && y == line.y1 {
@@ -1012,6 +1044,43 @@ impl Gpu {
                 y += sy;
             }
         }
+    }
+
+    fn write_pixel(&mut self, i: usize, color: u16, semi: bool, abr: u8, mask_src: u16) {
+        if self.preserve_masked_pixels && self.vram[i] & 0x8000 != 0 {
+            return;
+        }
+
+        let mut color = color;
+
+        if semi {
+            let dst = self.vram[i];
+            let br = dst & 0x1f;
+            let bg = (dst >> 5) & 0x1f;
+            let bb = (dst >> 10) & 0x1f;
+            let fr = color & 0x1f;
+            let fg = (color >> 5) & 0x1f;
+            let fb = (color >> 10) & 0x1f;
+
+            let blend = |back: u16, front: u16| -> u16 {
+                match abr {
+                    0 => (back + front) / 2,
+                    1 => (back + front).min(31),
+                    2 => back.saturating_sub(front),
+                    _ => (back + front / 4).min(31),
+                }
+            };
+
+            color = blend(br, fr) | (blend(bg, fg) << 5) | (blend(bb, fb) << 10);
+        }
+
+        let mask = if self.force_set_mask_bit {
+            0x8000
+        } else {
+            mask_src
+        };
+
+        self.vram[i] = (color & 0x7fff) | mask;
     }
 
     pub fn gp1(&mut self, val: u32) {
@@ -1336,7 +1405,7 @@ impl Gpu {
                     | (((b as u16 >> 3) & 0x1f) << 10)) as u16;
 
                 let i = self.vram_index(x as u16, y as u16);
-                self.vram[i] = color;
+                self.write_pixel(i, color, tri.semi_transparent, self.semi_transparency, 0);
             }
         }
     }
@@ -1511,6 +1580,7 @@ struct Rect {
     w: i32,
     h: i32,
     color: u16,
+    semi_transparent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1520,6 +1590,7 @@ struct Line {
     x1: i32,
     y1: i32,
     colors: [Color; 2],
+    semi_transparent: bool,
 }
 
 #[derive(Clone, Copy)]
