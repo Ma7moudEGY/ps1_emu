@@ -254,15 +254,6 @@ impl Renderer {
     }
 
     pub fn display_vram(&mut self, vram: &[u16], src_x: u16, src_y: u16, w: u32, h: u32) {
-        let mut rgba = vec![0u8; 1024 * 512 * 4];
-        for (i, &p) in vram.iter().enumerate() {
-            let o = i * 4;
-            rgba[o] = ((p & 0x1f) << 3) as u8;
-            rgba[o + 1] = (((p >> 5) & 0x1f) << 3) as u8;
-            rgba[o + 2] = (((p >> 10) & 0x1f) << 3) as u8;
-            rgba[o + 3] = 255;
-        }
-
         let size = self.window.inner_size();
 
         unsafe {
@@ -292,8 +283,8 @@ impl Renderer {
                 1024,
                 512,
                 glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&rgba)),
+                glow::UNSIGNED_SHORT_1_5_5_5_REV,
+                glow::PixelUnpackData::Slice(Some(as_bytes(vram))),
             );
 
             self.gl.use_program(Some(self.vram_program));
