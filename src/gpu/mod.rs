@@ -275,6 +275,7 @@ impl Gpu {
     fn gp0_nop(&mut self) {}
 
     fn gp0_draw_mode(&mut self) {
+        self.flush();
         let val = self.gp0_command[0];
 
         self.page_base_x = (val & 0xf) as u8;
@@ -296,6 +297,7 @@ impl Gpu {
     }
 
     fn gp0_drawing_area_top_left(&mut self) {
+        self.flush();
         let val = self.gp0_command[0];
 
         self.drawing_area_top = ((val >> 10) & 0x3ff) as u16;
@@ -303,6 +305,7 @@ impl Gpu {
     }
 
     fn gp0_drawing_area_bottom_right(&mut self) {
+        self.flush();
         let val = self.gp0_command[0];
 
         self.drawing_area_bottom = ((val >> 10) & 0x3ff) as u16;
@@ -320,6 +323,7 @@ impl Gpu {
     }
 
     fn gp0_texture_window(&mut self) {
+        self.flush();
         let val = self.gp0_command[0];
 
         self.texture_window_x_mask = (val & 0x1f) as u8;
@@ -329,6 +333,7 @@ impl Gpu {
     }
 
     fn gp0_mask_bit_setting(&mut self) {
+        self.flush();
         let val = self.gp0_command[0];
 
         self.force_set_mask_bit = (val & 1) != 0;

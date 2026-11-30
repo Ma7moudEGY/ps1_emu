@@ -198,12 +198,6 @@ impl Cpu {
     }
 
     fn exception(&mut self, cause: Exception) {
-        if cause != Exception::Int {
-            println!(
-                "EXC {:x} pc {:08x} epc {:08x} delay_slot {} a0 {:08x} sr {:08x}",
-                cause as u32, self.current_pc, self.epc, self.delay_slot, self.regs[4], self.sr
-            );
-        }
         let handler: u32 = match self.sr & (1 << 22) != 0 {
             true => 0xbfc00180,
             false => 0x80000080,
