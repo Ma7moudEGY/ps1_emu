@@ -12,6 +12,7 @@ mod interconnect;
 mod interrupts;
 mod memory;
 mod timers;
+mod gte;
 
 const CYCLES_PER_FRAME: u32 = 33868800 / 60;
 

@@ -1,4 +1,8 @@
-use crate::cpu::{Cpu, RegisterIndex, exception::Exception::{self, CoprocessorError, StoreAddressError}, instruction::{Instruction}};
+use crate::cpu::{
+    Cpu, RegisterIndex,
+    exception::Exception::{self, CoprocessorError, StoreAddressError},
+    instruction::Instruction,
+};
 
 pub(super) fn op_illegal(cpu: &mut Cpu, instruction: Instruction) {
     println!("IllegalInstruction_{}!", instruction.raw);
@@ -227,7 +231,6 @@ pub(super) fn op_sh(cpu: &mut Cpu, instruction: Instruction) {
     } else {
         cpu.exception(StoreAddressError);
     }
-
 }
 
 pub(super) fn op_bne(cpu: &mut Cpu, instruction: Instruction) {
@@ -336,7 +339,7 @@ pub(super) fn op_lbu(cpu: &mut Cpu, instruction: Instruction) {
 
     let addr = cpu.reg(s).wrapping_add(i);
 
-    let v :u8 = cpu.load(addr);
+    let v: u8 = cpu.load(addr);
 
     cpu.load = (t, v as u32);
 }
@@ -403,7 +406,7 @@ pub(super) fn op_divu(cpu: &mut Cpu, instruction: Instruction) {
         cpu.lo = 0xffffffff;
     } else {
         cpu.hi = n % d;
-        cpu.lo = n /d;
+        cpu.lo = n / d;
     }
 }
 
@@ -422,7 +425,7 @@ pub(super) fn op_slt(cpu: &mut Cpu, instruction: Instruction) {
 
     let s = cpu.reg(s) as i32;
     let t = cpu.reg(t) as i32;
-    
+
     let v = s < t;
 
     cpu.set_reg(d, v as u32);
@@ -588,7 +591,7 @@ pub(super) fn op_lwl(cpu: &mut Cpu, instruction: Instruction) {
         0 => (cur_v & 0x00ffffff) | (aligned_word << 24),
         1 => (cur_v & 0x0000ffff) | (aligned_word << 16),
         2 => (cur_v & 0x000000ff) | (aligned_word << 8),
-        3 => aligned_word,                               // the guide does (cur_v & 0x00000000) | (aligned_word << 0) which just returns the aligned word
+        3 => aligned_word, // the guide does (cur_v & 0x00000000) | (aligned_word << 0) which just returns the aligned word
         _ => unreachable!(),
     };
 
@@ -611,7 +614,7 @@ pub(super) fn op_lwr(cpu: &mut Cpu, instruction: Instruction) {
         3 => (cur_v & 0xff000000) | (aligned_word >> 24),
         2 => (cur_v & 0xffff0000) | (aligned_word >> 16),
         1 => (cur_v & 0xffffff00) | (aligned_word >> 8),
-        0 => aligned_word,                               // the guide does (cur_v & 0x00000000) | (aligned_word >> 0) which just returns the aligned word
+        0 => aligned_word, // the guide does (cur_v & 0x00000000) | (aligned_word >> 0) which just returns the aligned word
         _ => unreachable!(),
     };
 
@@ -633,7 +636,7 @@ pub(super) fn op_swl(cpu: &mut Cpu, instruction: Instruction) {
         0 => (cur_mem & 0xffffff00) | (v >> 24),
         1 => (cur_mem & 0xffff0000) | (v >> 16),
         2 => (cur_mem & 0xff000000) | (v >> 8),
-        3 => v,                                 // same as the two above (cur_mem & 0x00000000 | (v >> 0))
+        3 => v, // same as the two above (cur_mem & 0x00000000 | (v >> 0))
         _ => unreachable!(),
     };
 
@@ -655,7 +658,7 @@ pub(super) fn op_swr(cpu: &mut Cpu, instruction: Instruction) {
         3 => (cur_mem & 0x00ffffff) | (v << 24),
         2 => (cur_mem & 0x0000ffff) | (v << 16),
         1 => (cur_mem & 0x000000ff) | (v << 8),
-        0 => v,                                 // same as the two above (cur_mem & 0x00000000 | (v >> 0))
+        0 => v, // same as the two above (cur_mem & 0x00000000 | (v >> 0))
         _ => unreachable!(),
     };
 
@@ -677,8 +680,31 @@ pub(super) fn op_cop1(cpu: &mut Cpu, _instruction: Instruction) {
     cpu.exception(CoprocessorError);
 }
 
-pub(super) fn op_cop2(_cpu: &mut Cpu, _instruction: Instruction) {
-    todo!("unhandled_GTE_instruction_{}", _instruction.raw);
+pub(super) fn op_cop2(cpu: &mut Cpu, instruction: Instruction) {
+    if instruction.raw & (1 << 25) != 0 {
+        cpu.gte.execute(instruction.raw & 0x1ffffff);
+        return;
+    }
+
+    match instruction.cop_opcode() {
+        0b00000 => {
+            let v = cpu.gte.read_data(instruction.d().0);
+            cpu.load = (instruction.t(), v);
+        }
+        0b00010 => {
+            let v = cpu.gte.read_control(instruction.d().0);
+            cpu.load = (instruction.t(), v);
+        }
+        0b00100 => {
+            let v = cpu.reg(instruction.t());
+            cpu.gte.write_data(instruction.d().0, v);
+        }
+        0b00110 => {
+            let v = cpu.reg(instruction.t());
+            cpu.gte.write_control(instruction.d().0, v);
+        }
+        _ => todo!("unhandled_cop2_{:08x}", instruction.raw),
+    }
 }
 
 pub(super) fn op_cop3(cpu: &mut Cpu, _instruction: Instruction) {
@@ -739,8 +765,10 @@ pub(super) fn op_lwc1(cpu: &mut Cpu, _instruction: Instruction) {
     cpu.exception(CoprocessorError);
 }
 
-pub(super) fn op_lwc2(cpu: &mut Cpu, _instruction: Instruction) {
-    cpu.exception(CoprocessorError);
+pub(super) fn op_lwc2(cpu: &mut Cpu, instruction: Instruction) {
+    let addr = cpu.reg(instruction.s()).wrapping_add(instruction.imm_se());
+    let v: u32 = cpu.load(addr);
+    cpu.gte.write_data(instruction.t().0, v);
 }
 
 pub(super) fn op_lwc3(cpu: &mut Cpu, _instruction: Instruction) {
@@ -755,14 +783,16 @@ pub(super) fn op_swc1(cpu: &mut Cpu, _instruction: Instruction) {
     cpu.exception(CoprocessorError);
 }
 
-pub(super) fn op_swc2(cpu: &mut Cpu, _instruction: Instruction) {
-    cpu.exception(CoprocessorError);
+pub(super) fn op_swc2(cpu: &mut Cpu, instruction: Instruction) {
+    let addr = cpu.reg(instruction.s()).wrapping_add(instruction.imm_se());
+    let v = cpu.gte.read_data(instruction.t().0);
+    cpu.store(addr, v);
 }
 
 pub(super) fn op_swc3(cpu: &mut Cpu, _instruction: Instruction) {
     cpu.exception(CoprocessorError);
 }
 
-pub(super) fn op_syscall(cpu: &mut Cpu, _:Instruction) {
+pub(super) fn op_syscall(cpu: &mut Cpu, _: Instruction) {
     cpu.exception(Exception::SysCall);
 }

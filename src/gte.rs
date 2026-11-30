@@ -1,0 +1,300 @@
+pub struct Gte {
+    data: [u32; 32],
+    control: [u32; 32],
+}
+
+const MAC_MAX: i64 = 0x7ff_ffff_ffff;
+const MAC_MIN: i64 = -0x800_0000_0000;
+
+impl Gte {
+    pub fn new() -> Self {
+        Gte {
+            data: [0; 32],
+            control: [0; 32],
+        }
+    }
+
+    pub fn read_data(&self, reg: u32) -> u32 {
+        match reg {
+            1 | 3 | 5 | 8..=11 => Self::se16(self.data[reg as usize]),
+            15 => self.data[14],
+            28 | 29 => self.read_irgb(),
+            31 => self.lzcr(),
+            _ => self.data[reg as usize],
+        }
+    }
+
+    pub fn write_data(&mut self, reg: u32, val: u32) {
+        match reg {
+            1 | 3 | 5 | 7 | 8..=11 | 16..=19 => self.data[reg as usize] = val & 0xffff,
+            15 => {
+                self.data[12] = self.data[13];
+                self.data[13] = self.data[14];
+                self.data[14] = val;
+            }
+            28 => {
+                self.data[9] = (val & 0x1f) << 7;
+                self.data[10] = ((val >> 5) & 0x1f) << 7;
+                self.data[11] = ((val >> 10) & 0x1f) << 7;
+            }
+            29 | 31 => {}
+            _ => self.data[reg as usize] = val,
+        }
+    }
+
+    fn read_irgb(&self) -> u32 {
+        let c = |r: usize| ((self.data[r] as u16 as i16 as i32) >> 7).clamp(0, 0x1f) as u32;
+        c(9) | (c(10) << 5) | (c(11) << 10)
+    }
+
+    fn lzcr(&self) -> u32 {
+        let v = self.data[30] as i32;
+        if v >= 0 {
+            v.leading_zeros()
+        } else {
+            (!v).leading_zeros()
+        }
+    }
+
+    pub fn read_control(&self, reg: u32) -> u32 {
+        match reg {
+            4 | 12 | 20 | 27 | 29 | 30 => Self::se16(self.control[reg as usize]),
+            31 => {
+                let f = self.control[31] & 0x7fff_f000;
+                let err = 0x7f80_0000 | 0x0007_e000;
+                f | if f & err != 0 { 0x8000_0000 } else { 0 }
+            }
+            _ => self.control[reg as usize],
+        }
+    }
+
+    pub fn write_control(&mut self, reg: u32, val: u32) {
+        match reg {
+            4 | 12 | 20 | 26 | 27 | 29 | 30 => self.control[reg as usize] = val & 0xffff,
+            31 => self.control[reg as usize] = val & 0x7fff_f000,
+            _ => self.control[reg as usize] = val,
+        }
+    }
+
+    pub fn execute(&mut self, cmd: u32) {
+        self.control[31] = 0;
+
+        let cmd = cmd & 0x1ff_ffff;
+        let op = cmd & 0x3f;
+        let sf = cmd & (1 << 19) != 0;
+        let lm = cmd & (1 << 10) != 0;
+
+        match op {
+            0x01 => self.rtps(sf, lm),
+            0x06 => self.nclip(),
+            0x2d => self.avsz3(),
+            0x2e => self.avsz4(),
+            _ => todo!("unhandled_gte_command_{:02x}", op),
+        }
+    }
+
+    fn rtps(&mut self, sf: bool, lm: bool) {
+        let vx = Self::se16_i(self.data[0]) as i64;
+        let vy = Self::se16_hi_i(self.data[0]) as i64;
+        let vz = Self::se16_i(self.data[1]) as i64;
+
+        let mac1 = (self.control[5] as i32 as i64) * 0x1000
+            + self.ctrl_s16(0) as i64 * vx
+            + self.ctrl_s16_hi(0) as i64 * vy
+            + self.ctrl_s16(1) as i64 * vz;
+        let mac2 = (self.control[6] as i32 as i64) * 0x1000
+            + self.ctrl_s16_hi(1) as i64 * vx
+            + self.ctrl_s16(2) as i64 * vy
+            + self.ctrl_s16_hi(2) as i64 * vz;
+        let mac3 = (self.control[7] as i32 as i64) * 0x1000
+            + self.ctrl_s16(3) as i64 * vx
+            + self.ctrl_s16_hi(3) as i64 * vy
+            + self.ctrl_s16(4) as i64 * vz;
+
+        self.set_mac_flag(1, mac1);
+        self.set_mac_flag(2, mac2);
+        self.set_mac_flag(3, mac3);
+
+        let shift = if sf { 12 } else { 0 };
+        let mac1 = mac1 >> shift;
+        let mac2 = mac2 >> shift;
+        let mac3 = mac3 >> shift;
+
+        self.data[25] = mac1 as u32;
+        self.data[26] = mac2 as u32;
+        self.data[27] = mac3 as u32;
+
+        let ir1 = self.saturate_ir(1, mac1, lm);
+        let ir2 = self.saturate_ir(2, mac2, lm);
+
+        let ir3_check = if sf { mac3 } else { mac3 >> 12 };
+        if ir3_check > 0x7fff || ir3_check < -0x8000 {
+            self.control[31] |= 1 << 22;
+        }
+        let ir3 = mac3.clamp(if lm { 0 } else { -0x8000 }, 0x7fff) as i32;
+
+        self.data[9] = ir1 as i16 as u16 as u32;
+        self.data[10] = ir2 as i16 as u16 as u32;
+        self.data[11] = ir3 as i16 as u16 as u32;
+
+        let sz3 = self.saturate_sz(if sf { mac3 } else { mac3 >> 12 });
+        self.push_sz(sz3);
+
+        let h = (self.control[26] & 0xffff) as u64;
+        let n = if sz3 == 0 {
+            self.control[31] |= 1 << 17;
+            0x1ffffu64
+        } else {
+            let n = (h * 0x20000 / sz3 as u64 + 1) / 2;
+            if n > 0x1ffff {
+                self.control[31] |= 1 << 17;
+                0x1ffff
+            } else {
+                n
+            }
+        };
+
+        let mac0 = n as i64 * ir1 as i64 + self.ctrl_s32(24) as i64;
+        self.data[24] = mac0 as u32;
+        self.set_mac0_flag(mac0);
+        let sx = self.saturate_sx(mac0 >> 16);
+
+        let mac0 = n as i64 * ir2 as i64 + self.ctrl_s32(25) as i64;
+        self.data[24] = mac0 as u32;
+        self.set_mac0_flag(mac0);
+        let sy = self.saturate_sy(mac0 >> 16);
+
+        self.push_sxy(sx, sy);
+
+        let mac0 = n as i64 * self.ctrl_s16(27) as i64 + self.ctrl_s32(28) as i64;
+        self.data[24] = mac0 as u32;
+        self.set_mac0_flag(mac0);
+        let ir0 = self.saturate_ir0(mac0 >> 12);
+        self.data[8] = ir0 as u32;
+    }
+
+    fn nclip(&mut self) {
+        let sx0 = Self::se16_i(self.data[12]) as i64;
+        let sy0 = Self::se16_hi_i(self.data[12]) as i64;
+        let sx1 = Self::se16_i(self.data[13]) as i64;
+        let sy1 = Self::se16_hi_i(self.data[13]) as i64;
+        let sx2 = Self::se16_i(self.data[14]) as i64;
+        let sy2 = Self::se16_hi_i(self.data[14]) as i64;
+
+        let mac0 = sx0 * sy1 + sx1 * sy2 + sx2 * sy0
+            - sx0 * sy2 - sx1 * sy0 - sx2 * sy1;
+
+        self.data[24] = mac0 as u32;
+        self.set_mac0_flag(mac0);
+    }
+
+    fn avsz3(&mut self) {
+        let mac0 = self.ctrl_s16(29) as i64
+            * (self.data[17] as i64 + self.data[18] as i64 + self.data[19] as i64);
+
+        self.data[24] = mac0 as u32;
+        self.set_mac0_flag(mac0);
+        self.data[7] = self.saturate_sz(mac0 >> 12) as u32;
+    }
+
+    fn avsz4(&mut self) {
+        let mac0 = self.ctrl_s16(30) as i64
+            * (self.data[16] as i64
+                + self.data[17] as i64
+                + self.data[18] as i64
+                + self.data[19] as i64);
+
+        self.data[24] = mac0 as u32;
+        self.set_mac0_flag(mac0);
+        self.data[7] = self.saturate_sz(mac0 >> 12) as u32;
+    }
+
+    fn set_mac_flag(&mut self, n: u32, value: i64) {
+        if value > MAC_MAX {
+            self.control[31] |= 1 << (30 - (n - 1));
+        } else if value < MAC_MIN {
+            self.control[31] |= 1 << (27 - (n - 1));
+        }
+    }
+
+    fn set_mac0_flag(&mut self, value: i64) {
+        if value > 0x7fff_ffff {
+            self.control[31] |= 1 << 16;
+        } else if value < -0x8000_0000 {
+            self.control[31] |= 1 << 15;
+        }
+    }
+
+    fn saturate_ir(&mut self, n: u32, value: i64, lm: bool) -> i32 {
+        let min = if lm { 0 } else { -0x8000 };
+        if value > 0x7fff || value < min {
+            self.control[31] |= 1 << (24 - (n - 1));
+        }
+        value.clamp(min, 0x7fff) as i32
+    }
+
+    fn saturate_sz(&mut self, value: i64) -> u16 {
+        if value > 0xffff || value < 0 {
+            self.control[31] |= 1 << 18;
+        }
+        value.clamp(0, 0xffff) as u16
+    }
+
+    fn saturate_sx(&mut self, value: i64) -> i32 {
+        if value > 0x3ff || value < -0x400 {
+            self.control[31] |= 1 << 14;
+        }
+        value.clamp(-0x400, 0x3ff) as i32
+    }
+
+    fn saturate_sy(&mut self, value: i64) -> i32 {
+        if value > 0x3ff || value < -0x400 {
+            self.control[31] |= 1 << 13;
+        }
+        value.clamp(-0x400, 0x3ff) as i32
+    }
+
+    fn saturate_ir0(&mut self, value: i64) -> i32 {
+        if value > 0x1000 || value < 0 {
+            self.control[31] |= 1 << 12;
+        }
+        value.clamp(0, 0x1000) as i32
+    }
+
+    fn push_sz(&mut self, sz: u16) {
+        self.data[16] = self.data[17];
+        self.data[17] = self.data[18];
+        self.data[18] = self.data[19];
+        self.data[19] = sz as u32;
+    }
+
+    fn push_sxy(&mut self, sx: i32, sy: i32) {
+        self.data[12] = self.data[13];
+        self.data[13] = self.data[14];
+        self.data[14] = sx as u16 as u32 | ((sy as u16 as u32) << 16);
+    }
+
+    fn ctrl_s16(&self, i: u32) -> i32 {
+        Self::se16_i(self.control[i as usize])
+    }
+
+    fn ctrl_s16_hi(&self, i: u32) -> i32 {
+        Self::se16_hi_i(self.control[i as usize])
+    }
+
+    fn ctrl_s32(&self, i: u32) -> i32 {
+        self.control[i as usize] as i32
+    }
+
+    fn se16(v: u32) -> u32 {
+        (v as u16 as i16 as i32) as u32
+    }
+
+    fn se16_i(v: u32) -> i32 {
+        v as u16 as i16 as i32
+    }
+
+    fn se16_hi_i(v: u32) -> i32 {
+        (v >> 16) as u16 as i16 as i32
+    }
+}

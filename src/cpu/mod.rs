@@ -5,6 +5,7 @@ use crate::{
 use exception::Exception;
 use icache::ICacheLine;
 use instruction::Instruction;
+use crate::gte::Gte;
 
 mod decode;
 mod exception;
@@ -37,6 +38,7 @@ pub struct Cpu {
     branch: bool,
     delay_slot: bool,
     icache: [ICacheLine; 256],
+    gte: Gte,
 }
 
 impl Cpu {
@@ -62,6 +64,7 @@ impl Cpu {
             branch: false,
             delay_slot: false,
             icache: [ICacheLine::new(); 256],
+            gte: Gte::new(),
         }
     }
 

@@ -173,7 +173,7 @@ impl Gpu {
         r |= (self.field as u32) << 13;
         r |= (self.texture_disable as u32) << 15;
         r |= self.hres.into_status();
-        // r |= (self.vres as u32) << 19; to avoid lock
+        // r |= (self.vres as u32) << 19; 
         r |= (self.vmode as u32) << 20;
         r |= (self.display_depth as u32) << 21;
         r |= (self.interlaced as u32) << 22;
