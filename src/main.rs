@@ -1,6 +1,6 @@
 use winit::{application::ApplicationHandler, event::{ElementState, WindowEvent}, event_loop::EventLoop, keyboard::{Key, KeyCode, PhysicalKey}};
 
-use crate::frontend::video::Renderer;
+use crate::{frontend::video::Renderer, interconnect::Interconnect};
 
 mod cop0;
 mod cpu;
@@ -13,6 +13,7 @@ mod interrupts;
 mod memory;
 mod timers;
 mod gte;
+mod cdrom;
 
 const CYCLES_PER_FRAME: u32 = 33868800 / 60;
 
@@ -99,7 +100,8 @@ fn main() {
     let gpu = gpu::Gpu::new();
     let interrupt_control = interrupts::InterruptControl::new();
     let timers = timers::Timers::new();
-    let inter = interconnect::Interconnect::new(bios, ram, dma, gpu, interrupt_control, timers);
+    let cdrom = cdrom::CdRom::new();
+    let inter = interconnect::Interconnect::new(bios, ram, dma, gpu, interrupt_control, timers, cdrom);
     let cpu = cpu::Cpu::new(inter);
 
     let event_loop = EventLoop::new().expect("failed_to_create_event_loop");

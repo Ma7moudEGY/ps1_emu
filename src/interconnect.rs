@@ -1,4 +1,5 @@
 use crate::{
+    cdrom::CdRom,
     dma::{Direction, Dma, Port, Step, Sync},
     gpu::Gpu,
     interrupts::InterruptControl,
@@ -13,8 +14,10 @@ pub struct Interconnect {
     gpu: Gpu,
     interrupt_control: InterruptControl,
     timers: Timers,
+    cdrom: CdRom,
     prev_vblank: bool,
     prev_dma_irq: bool,
+    prev_cdrom_irq: bool,
 }
 
 impl Interconnect {
@@ -25,6 +28,7 @@ impl Interconnect {
         gpu: Gpu,
         interrupt_control: InterruptControl,
         timers: Timers,
+        cdrom: CdRom,
     ) -> Self {
         Interconnect {
             bios: bios,
@@ -33,8 +37,10 @@ impl Interconnect {
             gpu: gpu,
             interrupt_control: interrupt_control,
             timers: timers,
+            cdrom: cdrom,
             prev_vblank: false,
             prev_dma_irq: false,
+            prev_cdrom_irq: false,
         }
     }
 
@@ -71,6 +77,10 @@ impl Interconnect {
 
         if let Some(_) = map::EXPANSION_1.contains(abs_addr) {
             return Addressable::from_u32(!0);
+        }
+
+        if let Some(offset) = map::CDROM.contains(abs_addr) {
+            return self.cdrom.load(offset);
         }
 
         todo!("unhandled_load_32_at_address_{:08x}", addr);
@@ -136,6 +146,11 @@ impl Interconnect {
 
         if let Some(offset) = map::EXPANSION_2.contains(abs_addr) {
             println!("unhandled_write_to_EXPANSION_2_register_{:x}", offset);
+            return;
+        }
+
+        if let Some(offset) = map::CDROM.contains(abs_addr) {
+            self.cdrom.store(offset, val);
             return;
         }
 
@@ -312,6 +327,7 @@ impl Interconnect {
 
     pub fn sync(&mut self, cycles: u32) {
         self.gpu.sync(cycles);
+        self.cdrom.sync(cycles);
 
         if self.gpu.in_vblank && !self.prev_vblank {
             self.interrupt_control.raise(0);
@@ -330,6 +346,12 @@ impl Interconnect {
             self.interrupt_control.raise(3);
         }
         self.prev_dma_irq = dma_irq;
+
+        let cdrom_irq = self.cdrom.irq();
+        if cdrom_irq && !self.prev_cdrom_irq {
+            self.interrupt_control.raise(2);
+        }
+        self.prev_cdrom_irq = cdrom_irq;
     }
 
     pub fn interrupt_pending(&self) -> bool {
@@ -385,6 +407,8 @@ mod map {
     pub const DMA: Range = Range(0x1f801080, 0x80);
 
     pub const GPU: Range = Range(0x1f801810, 0x8);
+
+    pub const CDROM: Range = Range(0x1f801800, 4);
 }
 
 #[derive(PartialEq, Eq, Debug)]
