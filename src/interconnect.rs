@@ -5,6 +5,7 @@ use crate::{
     interrupts::InterruptControl,
     memory::{Bios, Ram},
     timers::Timers,
+    joypad::Joypad,
 };
 
 pub struct Interconnect {
@@ -15,6 +16,7 @@ pub struct Interconnect {
     interrupt_control: InterruptControl,
     timers: Timers,
     cdrom: CdRom,
+    joypad: Joypad,
     prev_vblank: bool,
     prev_dma_irq: bool,
     prev_cdrom_irq: bool,
@@ -29,6 +31,7 @@ impl Interconnect {
         interrupt_control: InterruptControl,
         timers: Timers,
         cdrom: CdRom,
+        joypad: Joypad,
     ) -> Self {
         Interconnect {
             bios: bios,
@@ -38,6 +41,7 @@ impl Interconnect {
             interrupt_control: interrupt_control,
             timers: timers,
             cdrom: cdrom,
+            joypad: joypad,
             prev_vblank: false,
             prev_dma_irq: false,
             prev_cdrom_irq: false,
@@ -81,6 +85,10 @@ impl Interconnect {
 
         if let Some(offset) = map::CDROM.contains(abs_addr) {
             return self.cdrom.load(offset);
+        }
+
+        if let Some(offset) = map::JOYPAD.contains(abs_addr) {
+            return self.joypad.load(offset);
         }
 
         todo!("unhandled_load_32_at_address_{:08x}", addr);
@@ -151,6 +159,11 @@ impl Interconnect {
 
         if let Some(offset) = map::CDROM.contains(abs_addr) {
             self.cdrom.store(offset, val);
+            return;
+        }
+
+        if let Some(offset) = map::JOYPAD.contains(abs_addr) {
+            self.joypad.store(offset, val);
             return;
         }
 
@@ -272,6 +285,7 @@ impl Interconnect {
                             1 => 0xffffff,
                             _ => addr.wrapping_sub(4) & 0x1fffff,
                         },
+                        Port::Gpu => self.gpu.dma_read(),
                         _ => todo!("unhandled_DMA_source_port_{}", port as u8),
                     };
 
@@ -409,6 +423,8 @@ mod map {
     pub const GPU: Range = Range(0x1f801810, 0x8);
 
     pub const CDROM: Range = Range(0x1f801800, 4);
+
+    pub const JOYPAD: Range = Range(0x1f801040, 16);
 }
 
 #[derive(PartialEq, Eq, Debug)]

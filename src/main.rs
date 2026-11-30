@@ -1,19 +1,25 @@
-use winit::{application::ApplicationHandler, event::{ElementState, WindowEvent}, event_loop::EventLoop, keyboard::{Key, KeyCode, PhysicalKey}};
+use winit::{
+    application::ApplicationHandler,
+    event::{ElementState, WindowEvent},
+    event_loop::EventLoop,
+    keyboard::{Key, KeyCode, PhysicalKey},
+};
 
 use crate::{frontend::video::Renderer, interconnect::Interconnect};
 
+mod cdrom;
 mod cop0;
 mod cpu;
 mod debugger;
 mod dma;
 mod frontend;
 mod gpu;
+mod gte;
 mod interconnect;
 mod interrupts;
 mod memory;
 mod timers;
-mod gte;
-mod cdrom;
+mod joypad;
 
 const CYCLES_PER_FRAME: u32 = 33868800 / 60;
 
@@ -51,6 +57,8 @@ impl App {
             self.cpu.interconnect_mut().gpu_mut().render(renderer);
             renderer.request_redraw();
         }
+
+        //  self.cpu.dump_loop();
     }
 }
 
@@ -81,13 +89,15 @@ impl ApplicationHandler for App {
                 if let Some(renderer) = &self.renderer {
                     renderer.resize();
                 }
-            },
+            }
             WindowEvent::RedrawRequested => self.run_frame(),
-            WindowEvent::KeyboardInput { event, ..} => {
-                if event.state == ElementState::Pressed && event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                {
                     event_loop.exit();
                 }
-            },
+            }
             _ => {}
         }
     }
@@ -101,13 +111,19 @@ fn main() {
     let interrupt_control = interrupts::InterruptControl::new();
     let timers = timers::Timers::new();
     let cdrom = cdrom::CdRom::new();
-    let inter = interconnect::Interconnect::new(bios, ram, dma, gpu, interrupt_control, timers, cdrom);
+    let joypad = joypad::Joypad::new();
+    let inter =
+        interconnect::Interconnect::new(bios, ram, dma, gpu, interrupt_control, timers, cdrom, joypad);
     let cpu = cpu::Cpu::new(inter);
 
     let event_loop = EventLoop::new().expect("failed_to_create_event_loop");
     let mut app = App {
-        cpu, renderer: None, cycles: 0
+        cpu,
+        renderer: None,
+        cycles: 0,
     };
 
-    event_loop.run_app(&mut app).expect("failed_to_run_event_loop");
+    event_loop
+        .run_app(&mut app)
+        .expect("failed_to_run_event_loop");
 }

@@ -8,9 +8,9 @@ pub struct CdRom {
     result: VecDeque<u8>,
     int_flags: u8,
     int_mask: u8,
-    pending: VecDeque<(u8, Vec<u8>)>,
-    delay: u32,
+    pending: VecDeque<(u32, u8, Vec<u8>)>,
     busy: bool,
+    stat: u8,
 }
 
 impl CdRom {
@@ -22,8 +22,8 @@ impl CdRom {
             int_flags: 0,
             int_mask: 0x1f,
             pending: VecDeque::new(),
-            delay: 0,
             busy: false,
+            stat: 0x02,
         }
     }
 
@@ -57,9 +57,7 @@ impl CdRom {
         match offset {
             0 => self.status(),
             1 => {
-                let b = self.result.pop_front().unwrap_or(0);
-                println!("rd {:02x} left {}", b, self.result.len());
-                b
+                self.result.pop_front().unwrap_or(0)
             }
             2 => 0,
             3 => {
@@ -78,7 +76,6 @@ impl CdRom {
             0 => self.index = val & 3,
             1 => {
                 if self.index == 0 {
-                    println!("cmd {:02x} params {:02x?}", val, self.params);
                     self.command(val);
                 }
             }
@@ -93,7 +90,6 @@ impl CdRom {
             },
             3 => {
                 if self.index == 1 {
-                    // println!("hclrctl <- {:02x} flags {:02x}", val, self.int_flags);
                     self.int_flags &= !(val & 0x1f);
                 }
             }
@@ -118,41 +114,52 @@ impl CdRom {
 
     fn command(&mut self, cmd: u8) {
         let params: Vec<u8> = self.params.drain(..).collect();
+        let s = self.stat;
 
         match cmd {
+            0x01 => self.respond(15_000, 3, vec![s]),
+            0x09 => {
+                self.respond(15_000, 3, vec![s]);
+                self.respond(1_000_000, 2, vec![s]);
+            }
+            0x0A => {
+                self.stat = 0x02;
+                self.respond(15_000, 3, vec![s]);
+                self.respond(900_000, 2, vec![0x02]);
+            }
+            0x0C | 0x0E => self.respond(15_000, 3, vec![s]),
             0x19 => match params.first() {
-                Some(0x20) => {
-                    self.respond(3, vec![0x97, 0x01, 0x10, 0xc2]);
-                }
-                _ => todo!("unhandled_cdrom_subcommand_params_{:02x?}", params),
+                Some(0x20) => self.respond(15_000, 3, vec![0x97, 0x01, 0x10, 0xc2]),
+                _ => todo!("cdrom_test_{:02x?}", params),
             },
+            0x1A => {
+                self.respond(15_000, 3, vec![s]);
+                self.respond(50_000, 5, vec![0x08, 0x40, 0, 0, 0, 0, 0, 0]);
+            }
             _ => todo!("unhandled_cdrom_command_{:02x}_params_{:02x?}", cmd, params),
         }
     }
 
-    fn respond(&mut self, irq: u8, bytes: Vec<u8>) {
-        self.pending.push_back((irq, bytes));
-        self.delay = 15_000;
+    fn respond(&mut self, delay: u32, irq: u8, bytes: Vec<u8>) {
+        self.pending.push_back((delay, irq, bytes));
         self.busy = true;
     }
 
     pub fn sync(&mut self, cycles: u32) {
-        if !self.busy {
+        let Some(front) = self.pending.front_mut() else {
+            return;
+        };
+        if front.0 > cycles {
+            front.0 -= cycles;
             return;
         }
-        if self.delay > cycles {
-            self.delay -= cycles;
+        front.0 = 0;
+        if self.int_flags != 0 {
             return;
         }
-        self.delay = 0;
+        let (_, irq, bytes) = self.pending.pop_front().unwrap();
         self.busy = false;
-
-        if self.int_flags == 0 {
-            if let Some((irq, bytes)) = self.pending.pop_front() {
-                println!("irq {} result {:02x?}", irq, bytes);
-                self.int_flags = irq;
-                self.result = bytes.into_iter().collect();
-            }
-        }
+        self.int_flags = irq;
+        self.result = bytes.into_iter().collect();
     }
 }

@@ -173,7 +173,7 @@ impl Gpu {
         r |= (self.field as u32) << 13;
         r |= (self.texture_disable as u32) << 15;
         r |= self.hres.into_status();
-        // r |= (self.vres as u32) << 19; 
+        // r |= (self.vres as u32) << 19;
         r |= (self.vmode as u32) << 20;
         r |= (self.display_depth as u32) << 21;
         r |= (self.interlaced as u32) << 22;
@@ -207,34 +207,26 @@ impl Gpu {
                 0x00 => (1, Gpu::gp0_nop as fn(&mut Gpu)),
                 0x01 => (1, Gpu::gp0_clear_cache as fn(&mut Gpu)),
                 0x02 => (3, Gpu::gp0_fill as fn(&mut Gpu)),
-                0x20 => (4, Gpu::gp0_triangle_mono as fn(&mut Gpu)),
-                0x22 => (4, Gpu::gp0_triangle_mono as fn(&mut Gpu)),
-                0x24 => (7, Gpu::gp0_triangle_texture_blend_opaque as fn(&mut Gpu)),
-                0x26 => (7, Gpu::gp0_triangle_texture_blend_opaque as fn(&mut Gpu)),
-                0x28 => (5, Gpu::gp0_quad_mono_opaque as fn(&mut Gpu)),
-                0x2a => (5, Gpu::gp0_quad_mono_opaque as fn(&mut Gpu)),
-                0x2c => (9, Gpu::gp0_quad_texture_blend_opaque as fn(&mut Gpu)),
-                0x2e => (9, Gpu::gp0_quad_texture_blend_opaque as fn(&mut Gpu)),
-                0x30 => (6, Gpu::gp0_triangle_shaded_opaque as fn(&mut Gpu)),
-                0x32 => (6, Gpu::gp0_triangle_shaded_opaque as fn(&mut Gpu)),
-                0x34 => (9, Gpu::gp0_gouraud_texture_triangle as fn(&mut Gpu)),
-                0x36 => (9, Gpu::gp0_gouraud_texture_triangle as fn(&mut Gpu)),
-                0x38 => (8, Gpu::gp0_quad_shaded_opaque as fn(&mut Gpu)),
-                0x3a => (8, Gpu::gp0_quad_shaded_opaque as fn(&mut Gpu)),
-                0x3c => (12, Gpu::gp0_gouraud_texture_quad as fn(&mut Gpu)),
-                0x3e => (12, Gpu::gp0_gouraud_texture_quad as fn(&mut Gpu)),
+                0x20..=0x23 => (4, Gpu::gp0_triangle_mono as fn(&mut Gpu)),
+                0x24..=0x27 => (7, Gpu::gp0_triangle_texture_blend_opaque as fn(&mut Gpu)),
+                0x28..=0x2b => (5, Gpu::gp0_quad_mono_opaque as fn(&mut Gpu)),
+                0x2c..=0x2f => (9, Gpu::gp0_quad_texture_blend_opaque as fn(&mut Gpu)),
+                0x30..=0x33 => (6, Gpu::gp0_triangle_shaded_opaque as fn(&mut Gpu)),
+                0x34..=0x37 => (9, Gpu::gp0_gouraud_texture_triangle as fn(&mut Gpu)),
+                0x38..=0x3b => (8, Gpu::gp0_quad_shaded_opaque as fn(&mut Gpu)),
+                0x3c..=0x3f => (12, Gpu::gp0_gouraud_texture_quad as fn(&mut Gpu)),
                 0x40 => (3, Gpu::gp0_line_flat as fn(&mut Gpu)),
                 0x42 => (3, Gpu::gp0_line_flat as fn(&mut Gpu)),
                 0x50 => (4, Gpu::gp0_line_gouraud as fn(&mut Gpu)),
                 0x52 => (4, Gpu::gp0_line_gouraud as fn(&mut Gpu)),
-                0x60 => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
-                0x64 => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
-                0x68 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
-                0x6c => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
-                0x70 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
-                0x74 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
-                0x78 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
-                0x7c => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x60..=0x63 => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x64..=0x67 => (4, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x68..=0x6b => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x6c..=0x6f => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x70..=0x73 => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x74..=0x77 => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x78..=0x7b => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x7c..=0x7f => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
                 0xa0 => (3, Gpu::gp0_image_load as fn(&mut Gpu)),
                 0xc0 => (3, Gpu::gp0_image_store as fn(&mut Gpu)),
                 0xe1 => (1, Gpu::gp0_draw_mode as fn(&mut Gpu)),
@@ -853,8 +845,8 @@ impl Gpu {
                     self.to_15bit(r as i32, g as i32, b as i32, x, y)
                 } else {
                     ((r as u16 >> 3) & 0x1f)
-                    | (((g as u16 >> 3) & 0x1f) << 5)
-                    | (((b as u16 >> 3) & 0x1f) << 10)
+                        | (((g as u16 >> 3) & 0x1f) << 5)
+                        | (((b as u16 >> 3) & 0x1f) << 10)
                 };
 
                 let i = self.vram_index(x as u16, y as u16);
@@ -898,19 +890,22 @@ impl Gpu {
     }
 
     fn gp0_rectangle(&mut self) {
-        let semi_transparent = self.gp0_command[0] & (1 << 25) != 0;
-
         let cmd = self.gp0_command[0];
+        let semi_transparent = cmd & (1 << 25) != 0;
+        let textured = cmd & (1 << 26) != 0;
         let siz = (cmd >> 27) & 3;
         let pos = self.gp0_command[1];
 
-        let x = (pos & 0xffff) as i32 + self.drawing_x_offset as i32;
-        let y = (pos >> 16) as i32 + self.drawing_y_offset as i32;
+        let px = ((pos << 21) as i32) >> 21;
+        let py = (((pos >> 16) << 21) as i32) >> 21;
+
+        let x = px + self.drawing_x_offset as i32;
+        let y = py + self.drawing_y_offset as i32;
 
         let (w, h) = match siz {
             0 => {
-                let size = self.gp0_command[2];
-                ((size & 0xffff) as i32, (size >> 16) as i32)
+                let size = self.gp0_command[if textured { 3 } else { 2 }];
+                ((size & 0x3ff) as i32, ((size >> 16) & 0x1ff) as i32)
             }
             1 => (1, 1),
             2 => (8, 8),
@@ -921,6 +916,26 @@ impl Gpu {
             | (((cmd >> 11) & 0x1f) << 5)
             | (((cmd >> 19) & 0x1f) << 10)) as u16;
 
+        let tex = if textured {
+            let uvclut = self.gp0_command[2];
+            let raw = cmd & (1 << 24) != 0;
+
+            let page = (self.page_base_x as u32
+                | ((self.page_base_y as u32) << 4)
+                | ((self.semi_transparency as u32) << 5)
+                | ((self.texture_depth as u32) << 7))
+                << 16;
+
+            Some(RectTexture {
+                u: (uvclut & 0xff) as u8,
+                v: ((uvclut >> 8) & 0xff) as u8,
+                tint: Color::from_gp0(cmd),
+                attrs: self.texture_attr(uvclut, page, raw),
+            })
+        } else {
+            None
+        };
+
         if w > 0 && h > 0 {
             self.pending_draws.push(PendingDraw::Rect(Rect {
                 x,
@@ -929,6 +944,7 @@ impl Gpu {
                 h,
                 color,
                 semi_transparent,
+                tex,
             }));
         }
     }
@@ -947,15 +963,75 @@ impl Gpu {
             return;
         }
 
+        let x_mask = self.texture_window_x_mask as u32 * 8;
+        let y_mask = self.texture_window_y_mask as u32 * 8;
+        let x_offset = self.texture_window_x_offset as u32 * 8;
+        let y_offset = self.texture_window_y_offset as u32 * 8;
+
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let i = self.vram_index(x as u16, y as u16);
+
+                let Some(t) = rect.tex else {
+                    self.write_pixel(
+                        i,
+                        rect.color,
+                        rect.semi_transparent,
+                        self.semi_transparency,
+                        0,
+                    );
+                    continue;
+                };
+
+                // textured rectangle: u = u0 + (x - rect.x), v = v0 + (y - rect.y)
+                let du = (x - rect.x) as u32;
+                let dv = (y - rect.y) as u32;
+
+                let mut u = if self.rectangle_texture_x_flip {
+                    (t.u as u32).wrapping_sub(du)
+                } else {
+                    t.u as u32 + du
+                } & 0xff;
+
+                let mut v = if self.rectangle_texture_y_flip {
+                    (t.v as u32).wrapping_sub(dv)
+                } else {
+                    t.v as u32 + dv
+                } & 0xff;
+
+                u = (u & !x_mask) | (x_offset & x_mask);
+                v = (v & !y_mask) | (y_offset & y_mask);
+
+                let texel = self.fetch_texel(u, v, &t.attrs);
+                if texel == 0 {
+                    continue;
+                }
+
+                let tr = (texel & 0x1f) as i32;
+                let tg = ((texel >> 5) & 0x1f) as i32;
+                let tb = ((texel >> 10) & 0x1f) as i32;
+
+                let mut r = (tr << 3) | (tr >> 2);
+                let mut g = (tg << 3) | (tg >> 2);
+                let mut b = (tb << 3) | (tb >> 2);
+
+                let color = if t.attrs.raw {
+                    ((r as u16 >> 3) & 0x1f)
+                        | (((g as u16 >> 3) & 0x1f) << 5)
+                        | (((b as u16 >> 3) & 0x1f) << 10)
+                } else {
+                    r = (r * t.tint.r as i32 / 128).clamp(0, 255);
+                    g = (g * t.tint.g as i32 / 128).clamp(0, 255);
+                    b = (b * t.tint.b as i32 / 128).clamp(0, 255);
+                    self.to_15bit(r, g, b, x, y)
+                };
+
                 self.write_pixel(
                     i,
-                    rect.color,
-                    rect.semi_transparent,
-                    self.semi_transparency,
-                    0,
+                    color,
+                    rect.semi_transparent && texel & 0x8000 != 0,
+                    t.attrs.abr,
+                    texel & 0x8000,
                 );
             }
         }
@@ -1243,6 +1319,11 @@ impl Gpu {
         lo | (hi << 16)
     }
 
+    pub fn dma_read(&mut self) -> u32 {
+        self.flush();
+        self.read()
+    }
+
     pub fn load<T: Addressable>(&mut self, offset: u32) -> T {
         if T::width() != AccessWidth::Word {
             panic!("unhandled_{:?}_GPU_load", T::width());
@@ -1411,9 +1492,9 @@ impl Gpu {
                 let color = if tri.gouraud {
                     self.to_15bit(r as i32, g as i32, b as i32, x, y)
                 } else {
-                    (((r as u16 >> 3) & 0x1f)   
-                    | (((g as u16 >> 3) & 0x1f) << 5)
-                    | (((b as u16 >> 3) & 0x1f) << 10)) as u16
+                    (((r as u16 >> 3) & 0x1f)
+                        | (((g as u16 >> 3) & 0x1f) << 5)
+                        | (((b as u16 >> 3) & 0x1f) << 10)) as u16
                 };
 
                 let i = self.vram_index(x as u16, y as u16);
@@ -1436,7 +1517,11 @@ impl Gpu {
     }
 
     fn to_15bit(&self, r: i32, g: i32, b: i32, x: i32, y: i32) -> u16 {
-        let offset = if self.dithering { DITHER[(y & 3) as usize][(x & 3) as usize] } else { 0 };
+        let offset = if self.dithering {
+            DITHER[(y & 3) as usize][(x & 3) as usize]
+        } else {
+            0
+        };
 
         let q = |c: i32| ((c + offset).clamp(0, 255) >> 3) as u16;
 
@@ -1594,6 +1679,14 @@ impl Transfer {
 }
 
 #[derive(Clone, Copy)]
+struct RectTexture {
+    u: u8,
+    v: u8,
+    tint: Color,
+    attrs: TextureAttributes,
+}
+
+#[derive(Clone, Copy)]
 struct Rect {
     x: i32,
     y: i32,
@@ -1601,6 +1694,7 @@ struct Rect {
     h: i32,
     color: u16,
     semi_transparent: bool,
+    tex: Option<RectTexture>,
 }
 
 #[derive(Clone, Copy)]

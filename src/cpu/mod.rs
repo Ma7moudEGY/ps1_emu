@@ -1,3 +1,4 @@
+use crate::gte::Gte;
 use crate::{
     cpu::{decode::decode, exception::Exception::LoadAddressError},
     interconnect::{Addressable, Interconnect},
@@ -5,7 +6,6 @@ use crate::{
 use exception::Exception;
 use icache::ICacheLine;
 use instruction::Instruction;
-use crate::gte::Gte;
 
 mod decode;
 mod exception;
@@ -32,7 +32,7 @@ pub struct Cpu {
     hi: u32,
     lo: u32,
     sr: u32,
-    current_pc: u32,
+    pub current_pc: u32,
     cause: u32,
     epc: u32,
     branch: bool,
@@ -68,6 +68,19 @@ impl Cpu {
         }
     }
 
+    pub fn debug_state(&self) -> (u32, u32, u32, u32) {
+        // pc, t1 ($9), ra ($31), sr
+        (self.pc, self.regs[9], self.regs[31], self.sr)
+    }
+
+    pub fn dump_loop(&mut self) {
+        for a in (0x45b0u32..0x45e0).step_by(4) {
+            let w: u32 = self.inter.load(a);
+            println!("{:08x}: {:08x}", a, w);
+        }
+        println!("regs {:08x?}", self.regs);
+    }
+
     pub(super) fn reg(&self, index: RegisterIndex) -> u32 {
         self.regs[index.0 as usize]
     }
@@ -81,13 +94,16 @@ impl Cpu {
         self.current_pc = self.pc;
 
         if self.current_pc % 4 != 0 {
+            self.delay_slot = self.branch;
             self.exception(LoadAddressError);
             self.inter.sync(1);
             return 1;
         }
 
         if self.sr & 1 != 0 && self.inter.interrupt_pending() {
+            self.delay_slot = self.branch; // the instruction at pc is in a delay slot iff the last one branched
             self.exception(Exception::Int);
+            self.branch = false;
             self.inter.sync(1);
             return 1;
         }
@@ -182,6 +198,12 @@ impl Cpu {
     }
 
     fn exception(&mut self, cause: Exception) {
+        if cause != Exception::Int {
+            println!(
+                "EXC {:x} pc {:08x} epc {:08x} delay_slot {} a0 {:08x} sr {:08x}",
+                cause as u32, self.current_pc, self.epc, self.delay_slot, self.regs[4], self.sr
+            );
+        }
         let handler: u32 = match self.sr & (1 << 22) != 0 {
             true => 0xbfc00180,
             false => 0x80000080,

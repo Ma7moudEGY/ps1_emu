@@ -24,7 +24,7 @@ impl InterruptControl {
         let val = val.as_u32();
 
         match offset {
-            0 => self.status &= !val,
+            0 => self.status &= val,
             4 => self.mask = val & 0x1ff,
             _ => unreachable!(),
         }
