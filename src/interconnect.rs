@@ -262,9 +262,13 @@ impl Interconnect {
 
         let mut addr = channel.base();
 
-        let mut remsz = match channel.transfer_size() {
-            Some(n) => n,
-            None => panic!("couldn't_figure_out_DMA_block_transfer_size"),
+        let mut remsz = if port == Port::CdRom {
+            (self.cdrom.data_len() / 4) as u32
+        } else {
+            match channel.transfer_size() {
+                Some(n) => n,
+                None => panic!("couldn't_figure_out_DMA_block_transfer_size"),
+            }
         };
 
         while remsz > 0 {
@@ -286,6 +290,13 @@ impl Interconnect {
                             _ => addr.wrapping_sub(4) & 0x1fffff,
                         },
                         Port::Gpu => self.gpu.dma_read(),
+                        Port::CdRom => {
+                            let mut w = 0u32;
+                            for i in 0..4 {
+                                w |= (self.cdrom.pop_byte() as u32) << (8 * i);
+                            }
+                            w
+                        }
                         _ => todo!("unhandled_DMA_source_port_{}", port as u8),
                     };
 

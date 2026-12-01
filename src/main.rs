@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use winit::{
     application::ApplicationHandler,
     event::{ElementState, WindowEvent},
@@ -134,7 +136,21 @@ fn main() {
     let gpu = gpu::Gpu::new();
     let interrupt_control = interrupts::InterruptControl::new();
     let timers = timers::Timers::new();
-    let cdrom = cdrom::CdRom::new();
+    let disc = match cdrom::Disc::from_cue(Path::new("roms/Pepsiman.cue")) {
+        Ok(d) => {
+            eprintln!(
+                "disc_loaded lba16={:?}",
+                d.user_data(16)
+                    .map(|s| String::from_utf8_lossy(&s[8..40]).trim().to_string())
+            );
+            Some(d)
+        }
+        Err(e) => {
+            eprintln!("failed_to_load_disc: {e}");
+            None
+        }
+    };
+    let cdrom = cdrom::CdRom::new(disc);
     let joypad = joypad::Joypad::new();
     let inter = interconnect::Interconnect::new(
         bios,

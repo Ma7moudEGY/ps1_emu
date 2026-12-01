@@ -1,4 +1,9 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    fs::{self},
+    io::{Error, ErrorKind::InvalidData},
+    path::{Path, PathBuf},
+};
 
 use crate::interconnect::Addressable;
 
@@ -11,10 +16,16 @@ pub struct CdRom {
     pending: VecDeque<(u32, u8, Vec<u8>)>,
     busy: bool,
     stat: u8,
+    disc: Option<Disc>,
+    lba: u32,
+    mode: u8,
+    reading: bool,
+    data: VecDeque<u8>,
+    sector_timer: u32,
 }
 
 impl CdRom {
-    pub fn new() -> Self {
+    pub fn new(disc: Option<Disc>) -> Self {
         CdRom {
             index: 0,
             params: Vec::new(),
@@ -24,6 +35,12 @@ impl CdRom {
             pending: VecDeque::new(),
             busy: false,
             stat: 0x02,
+            disc: disc,
+            lba: 0,
+            mode: 0,
+            reading: false,
+            data: VecDeque::new(),
+            sector_timer: 0,
         }
     }
 
@@ -42,6 +59,10 @@ impl CdRom {
             r |= 1 << 4;
         }
 
+        if !self.data.is_empty() {
+            r |= 1 << 6;
+        }
+
         if !self.result.is_empty() {
             r |= 1 << 5;
         }
@@ -56,10 +77,8 @@ impl CdRom {
     fn load_byte(&mut self, offset: u32) -> u8 {
         match offset {
             0 => self.status(),
-            1 => {
-                self.result.pop_front().unwrap_or(0)
-            }
-            2 => 0,
+            1 => self.result.pop_front().unwrap_or(0),
+            2 => self.data.pop_front().unwrap_or(0),
             3 => {
                 if self.index & 1 == 1 {
                     self.int_flags | 0xe0
@@ -115,26 +134,78 @@ impl CdRom {
     fn command(&mut self, cmd: u8) {
         let params: Vec<u8> = self.params.drain(..).collect();
         let s = self.stat;
+        println!("cd cmd {:02x} {:02x?}", cmd, params);
 
         match cmd {
             0x01 => self.respond(15_000, 3, vec![s]),
-            0x09 => {
+            0x02 => {
+                let m = bcd(params.first().copied().unwrap_or(0)) as u32;
+                let sec = bcd(params.get(1).copied().unwrap_or(0)) as u32;
+                let f = bcd(params.get(2).copied().unwrap_or(0)) as u32;
+                self.lba = (m * 60 * 75 + sec * 75 + f).saturating_sub(150);
                 self.respond(15_000, 3, vec![s]);
-                self.respond(1_000_000, 2, vec![s]);
+            }
+            0x06 => {
+                self.reading = true;
+                self.stat = 0x22;
+                self.respond(15_000, 3, vec![s]);
+            }
+            0x09 => {
+                self.reading = false;
+                self.stat = 0x02;
+                self.respond(15_000, 3, vec![s]);
+                self.respond(1_000_000, 2, vec![0x02]);
             }
             0x0A => {
                 self.stat = 0x02;
                 self.respond(15_000, 3, vec![s]);
                 self.respond(900_000, 2, vec![0x02]);
             }
-            0x0C | 0x0E => self.respond(15_000, 3, vec![s]),
+            0x0C => self.respond(15_000, 3, vec![s]),
+            0x0E => {
+                self.mode = params.first().copied().unwrap_or(0);
+                self.respond(15_000, 3, vec![s]);
+            }
+            0x13 => {
+                let last = self.disc.as_ref().map_or(1, |d| d.last_track());
+                self.respond(15_000, 3, vec![s, 0x01, to_bcd(last)]);
+            }
+            0x14 => {
+                let track = bcd(params.first().copied().unwrap_or(0));
+                let start = if track == 0 {
+                    150
+                } else {
+                    self.disc
+                        .as_ref()
+                        .and_then(|d| d.track_start(track))
+                        .map_or(150, |n| n + 150)
+                };
+                let (m, sec, f) = msf(start);
+                self.respond(15_000, 3, vec![s, to_bcd(m), to_bcd(sec), to_bcd(f)]);
+            }
+            0x15 => {
+                self.respond(15_000, 3, vec![s]);
+                self.respond(50_000, 2, vec![s]);
+            }
             0x19 => match params.first() {
                 Some(0x20) => self.respond(15_000, 3, vec![0x97, 0x01, 0x10, 0xc2]),
                 _ => todo!("cdrom_test_{:02x?}", params),
             },
             0x1A => {
                 self.respond(15_000, 3, vec![s]);
-                self.respond(50_000, 5, vec![0x08, 0x40, 0, 0, 0, 0, 0, 0]);
+                if self.disc.is_some() {
+                    self.respond(
+                        50_000,
+                        2,
+                        vec![0x02, 0x00, 0x20, 0x00, b'S', b'C', b'E', b'A'],
+                    );
+                } else {
+                    self.respond(50_000, 5, vec![0x08, 0x40, 0, 0, 0, 0, 0, 0]);
+                }
+            }
+            0x1E => {
+                self.respond(15_000, 3, vec![s]);
+                self.respond(33_868_800, 2, vec![s]);
             }
             _ => todo!("unhandled_cdrom_command_{:02x}_params_{:02x?}", cmd, params),
         }
@@ -146,6 +217,17 @@ impl CdRom {
     }
 
     pub fn sync(&mut self, cycles: u32) {
+        if self.reading && self.int_flags == 0 && self.data.is_empty() {
+            self.sector_timer += cycles;
+            if self.sector_timer >= SECTOR_CYCLES {
+                self.sector_timer = 0;
+                if let Some(sec) = self.disc.as_ref().and_then(|d| d.user_data(self.lba)) {
+                    self.data = sec.iter().copied().collect();
+                    self.int_flags = 1; // INT1, delivered when kernel acks
+                    self.lba += 1;
+                }
+            }
+        }
         let Some(front) = self.pending.front_mut() else {
             return;
         };
@@ -158,8 +240,253 @@ impl CdRom {
             return;
         }
         let (_, irq, bytes) = self.pending.pop_front().unwrap();
-        self.busy = false;
+        self.busy = !self.pending.is_empty();
         self.int_flags = irq;
         self.result = bytes.into_iter().collect();
     }
+
+    pub fn data_len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn pop_byte(&mut self) -> u8 {
+        self.data.pop_front().unwrap_or(0)
+    }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum TrackMode {
+    Mode1,
+    Mode2,
+    Audio,
+}
+
+pub struct Track {
+    pub number: u8,
+    pub start_lba: u32,
+    pub file_offset: u64,
+    pub mode: TrackMode,
+}
+
+pub struct Disc {
+    data: Vec<u8>,
+    tracks: Vec<Track>,
+    sector_size: usize,
+}
+
+impl Disc {
+    pub fn from_bin(path: &Path) -> std::io::Result<Disc> {
+        let data = fs::read(path)?;
+        let sector_size = if data.len() % 2352 == 0 {
+            2352
+        } else if data.len() % 2048 == 0 {
+            2048
+        } else {
+            return Err(Error::new(InvalidData, "bad_bin_size"));
+        };
+
+        Ok(Disc {
+            data,
+            tracks: vec![Track {
+                number: 1,
+                start_lba: 0,
+                file_offset: 0,
+                mode: TrackMode::Mode2,
+            }],
+            sector_size,
+        })
+    }
+
+    fn offset_of(&self, lba: u32) -> Option<usize> {
+        let track = self.tracks.iter().rev().find(|t| lba >= t.start_lba)?;
+
+        if track.mode == TrackMode::Audio {
+            return None;
+        }
+
+        let rel = (lba - track.start_lba) as usize;
+        let sec = track.file_offset as usize + rel * self.sector_size;
+        let skip = if self.sector_size == 2352 {
+            match self.data.get(sec + 15)? {
+                1 => 16,
+                _ => 24,
+            }
+        } else {
+            0
+        };
+
+        Some(track.file_offset as usize + rel * self.sector_size + skip)
+    }
+
+    pub fn user_data(&self, lba: u32) -> Option<[u8; 2048]> {
+        let off = self.offset_of(lba)?;
+        let bytes = self.data.get(off..off + 2048)?;
+
+        bytes.try_into().ok()
+    }
+
+    pub fn from_cue(path: &Path) -> std::io::Result<Disc> {
+        let text = fs::read_to_string(path)?;
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+
+        let mut bin_path: Option<PathBuf> = None;
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut pending: Option<(u8, TrackMode)> = None;
+        let mut sector_size: Option<usize> = None;
+
+        for line in text.lines() {
+            let line = line.trim();
+
+            if line.is_empty() {
+                continue;
+            }
+
+            let (kw, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            let kw = kw.to_ascii_uppercase();
+            let rest = rest.trim();
+
+            match kw.as_str() {
+                "FILE" => {
+                    if bin_path.is_some() {
+                        return Err(Error::new(
+                            InvalidData,
+                            "cue_with_multiple_files_unsupported",
+                        ));
+                    }
+
+                    let name = if let Some(s) = rest.strip_prefix('"') {
+                        s.split('"').next().unwrap_or("")
+                    } else {
+                        rest.split_whitespace().next().unwrap_or("")
+                    };
+
+                    if name.is_empty() {
+                        return Err(Error::new(InvalidData, "cue_file_has_no_name"));
+                    }
+
+                    bin_path = Some(dir.join(name));
+                }
+                "TRACK" => {
+                    let mut it = rest.split_whitespace();
+
+                    let number = it
+                        .next()
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .ok_or_else(|| Error::new(InvalidData, "bad_cue_track_number"))?;
+
+                    let (mode, size) = match it.next() {
+                        Some(m) if m.eq_ignore_ascii_case("AUDIO") => (TrackMode::Audio, 2352),
+                        Some(m) if m.eq_ignore_ascii_case("MODE1/2352") => (TrackMode::Mode1, 2352),
+                        Some(m) if m.eq_ignore_ascii_case("MODE2/2352") => (TrackMode::Mode2, 2352),
+                        Some(m) if m.eq_ignore_ascii_case("MODE1/2048") => (TrackMode::Mode1, 2048),
+                        Some(m) => {
+                            return Err(Error::new(
+                                InvalidData,
+                                format!("unsupported_cue_track_mode_{}", m),
+                            ));
+                        }
+                        None => return Err(Error::new(InvalidData, "cue_track_has_no_mode")),
+                    };
+
+                    if let Some(existing) = sector_size {
+                        if existing != size {
+                            return Err(Error::new(InvalidData, "cue_mixed_sector_sizes"));
+                        }
+                    }
+                    sector_size = Some(size);
+
+                    pending = Some((number, mode));
+                }
+                "INDEX" => {
+                    let Some((number, mode)) = pending else {
+                        continue;
+                    };
+
+                    let mut it = rest.split_whitespace();
+                    let index = it.next();
+
+                    if index != Some("01") {
+                        continue;
+                    }
+
+                    let msf = it
+                        .next()
+                        .and_then(parse_msf)
+                        .ok_or_else(|| Error::new(InvalidData, "bad_cue_index_msf"))?;
+
+                    tracks.push(Track {
+                        number: number,
+                        start_lba: msf.saturating_sub(150),
+                        file_offset: 0,
+                        mode: mode,
+                    });
+
+                    pending = None;
+                }
+                _ => {}
+            }
+        }
+
+        let bin_path = bin_path.ok_or_else(|| Error::new(InvalidData, "cue_has_no_file"))?;
+        let sector_size =
+            sector_size.ok_or_else(|| Error::new(InvalidData, "cue_has_no_tracks"))?;
+
+        let data = fs::read(bin_path)?;
+
+        if data.len() % sector_size != 0 {
+            return Err(Error::new(
+                InvalidData,
+                "bin_size_not_multiple_of_sector_size",
+            ));
+        }
+
+        tracks.sort_by_key(|t| t.start_lba);
+
+        Ok(Disc {
+            data,
+            tracks,
+            sector_size,
+        })
+    }
+
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn last_track(&self) -> u8 {
+        self.tracks.iter().map(|t| t.number).max().unwrap_or(1)
+    }
+
+    pub fn track_start(&self, number: u8) -> Option<u32> {
+        self.tracks
+            .iter()
+            .find(|t| t.number == number)
+            .map(|t| t.start_lba)
+    }
+}
+
+fn parse_msf(s: &str) -> Option<u32> {
+    let mut p = s.split(':');
+    let m: u32 = p.next()?.parse().ok()?;
+    let s: u32 = p.next()?.parse().ok()?;
+    let f: u32 = p.next()?.parse().ok()?;
+    Some((m * 60 + s) * 75 + f)
+}
+
+fn bcd(v: u8) -> u8 {
+    (v >> 4) * 10 + (v & 0xf)
+}
+
+fn to_bcd(v: u8) -> u8 {
+    ((v / 10) << 4) | (v % 10)
+}
+
+fn msf(lba: u32) -> (u8, u8, u8) {
+    (
+        ((lba / (60 * 75)) % 100) as u8,
+        ((lba / 75) % 60) as u8,
+        (lba % 75) as u8,
+    )
+}
+
+const SECTOR_CYCLES: u32 = 225_792; // 2x speed: 33868800 * 2352 / 4 / 44100 / 2
