@@ -17,9 +17,9 @@ mod gpu;
 mod gte;
 mod interconnect;
 mod interrupts;
+mod joypad;
 mod memory;
 mod timers;
-mod joypad;
 
 const CYCLES_PER_FRAME: u32 = 33868800 / 60;
 
@@ -97,7 +97,31 @@ impl ApplicationHandler for App {
                 {
                     event_loop.exit();
                 }
+
+                let bit = match event.physical_key {
+                    PhysicalKey::Code(KeyCode::ArrowUp) => Some(4),
+                    PhysicalKey::Code(KeyCode::ArrowDown) => Some(6),
+                    PhysicalKey::Code(KeyCode::ArrowLeft) => Some(7),
+                    PhysicalKey::Code(KeyCode::ArrowRight) => Some(5),
+                    PhysicalKey::Code(KeyCode::KeyZ) => Some(14), // Cross
+                    PhysicalKey::Code(KeyCode::KeyX) => Some(13), // Circle
+                    PhysicalKey::Code(KeyCode::KeyA) => Some(15), // Square
+                    PhysicalKey::Code(KeyCode::KeyS) => Some(12), // Triangle
+                    PhysicalKey::Code(KeyCode::Enter) => Some(3), // Start
+                    PhysicalKey::Code(KeyCode::ShiftRight) => Some(0), // Select
+                    PhysicalKey::Code(KeyCode::KeyQ) => Some(10), // L1
+                    PhysicalKey::Code(KeyCode::KeyW) => Some(11), // R1
+                    _ => None,
+                };
+                if let Some(bit) = bit {
+                    let pressed = event.state == ElementState::Pressed;
+                    self.cpu
+                        .interconnect_mut()
+                        .joypad_mut()
+                        .set_button(bit, pressed);
+                }
             }
+            WindowEvent::Focused(false) => self.cpu.interconnect_mut().joypad_mut().reset_buttons(),
             _ => {}
         }
     }
@@ -112,8 +136,16 @@ fn main() {
     let timers = timers::Timers::new();
     let cdrom = cdrom::CdRom::new();
     let joypad = joypad::Joypad::new();
-    let inter =
-        interconnect::Interconnect::new(bios, ram, dma, gpu, interrupt_control, timers, cdrom, joypad);
+    let inter = interconnect::Interconnect::new(
+        bios,
+        ram,
+        dma,
+        gpu,
+        interrupt_control,
+        timers,
+        cdrom,
+        joypad,
+    );
     let cpu = cpu::Cpu::new(inter);
 
     let event_loop = EventLoop::new().expect("failed_to_create_event_loop");

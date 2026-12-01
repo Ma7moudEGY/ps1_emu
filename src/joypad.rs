@@ -7,19 +7,28 @@ pub struct Joypad {
     mode: u16,
     ctrl: u16,
     baud: u16,
+    buttons: u16,
+    phase: u8,
 }
 
 impl Joypad {
     pub fn new() -> Self {
-        Joypad { rx: VecDeque::new(), mode: 0, ctrl: 0, baud: 0 }
+        Joypad {
+            rx: VecDeque::new(),
+            mode: 0,
+            ctrl: 0,
+            baud: 0,
+            buttons: 0xffff,
+            phase: 0,
+        }
     }
 
     fn stat(&self) -> u32 {
-        let mut s = 0b101; // bit0 TX ready, bit2 TX finished
+        let mut s = 0b101;
         if !self.rx.is_empty() {
-            s |= 1 << 1; // RX FIFO not empty
+            s |= 1 << 1;
         }
-        s // bit7 (DSR/ACK) stays 0: no device
+        s
     }
 
     pub fn load<T: Addressable>(&mut self, offset: u32) -> T {
@@ -38,9 +47,9 @@ impl Joypad {
         let v = val.as_u32();
         match offset {
             0 => {
-                // transfer only happens when TXEN (ctrl bit 0) is set
                 if self.ctrl & 1 != 0 {
-                    self.rx.push_back(0xff); // no controller: line idles high
+                    let reply = self.transfer(v as u8);
+                    self.rx.push_back(reply);
                 }
             }
             8 => self.mode = v as u16,
@@ -51,6 +60,7 @@ impl Joypad {
                     self.mode = 0;
                     self.ctrl = 0;
                     self.baud = 0;
+                    self.phase = 0;
                 } else {
                     // bit 4 (ack) is self-clearing
                     self.ctrl = (v as u16) & !0x10;
@@ -59,5 +69,39 @@ impl Joypad {
             0xe => self.baud = v as u16,
             _ => {}
         }
+    }
+
+    fn transfer(&mut self, out: u8) -> u8 {
+        match (self.phase, out) {
+            (_, 0x01) => {
+                self.phase = 1;
+                0x41
+            }
+            (1, 0x42) => {
+                self.phase = 2;
+                0x5a
+            }
+            (2, 0x00) => {
+                self.phase = 3;
+                (self.buttons & 0xff) as u8
+            }
+            (3, 0x00) => {
+                self.phase = 4;
+                (self.buttons >> 8) as u8
+            }
+            _ => 0xff,
+        }
+    }
+
+    pub fn set_button(&mut self, bit: u16, pressed: bool) {
+        if pressed {
+            self.buttons &= !(1 << bit);
+        } else {
+            self.buttons |= 1 << bit;
+        }
+    }
+
+    pub fn reset_buttons(&mut self) {
+        self.buttons = 0xffff;
     }
 }

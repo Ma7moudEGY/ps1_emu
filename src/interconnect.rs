@@ -3,9 +3,9 @@ use crate::{
     dma::{Direction, Dma, Port, Step, Sync},
     gpu::Gpu,
     interrupts::InterruptControl,
+    joypad::Joypad,
     memory::{Bios, Ram},
     timers::Timers,
-    joypad::Joypad,
 };
 
 pub struct Interconnect {
@@ -337,6 +337,10 @@ impl Interconnect {
 
     pub fn gpu_mut(&mut self) -> &mut Gpu {
         &mut self.gpu
+    }
+
+    pub fn joypad_mut(&mut self) -> &mut Joypad {
+        &mut self.joypad
     }
 
     pub fn sync(&mut self, cycles: u32) {

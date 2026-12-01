@@ -285,7 +285,7 @@ impl Gpu {
         self.texture_depth = match (val >> 7) & 3 {
             0 => TextureDepth::T4Bit,
             1 => TextureDepth::T8Bit,
-            2 => TextureDepth::T15Bit,
+            2 | 3 => TextureDepth::T15Bit,
             n => todo!("unhandled_texture_depth_{}", n),
         };
 
