@@ -20,6 +20,7 @@ mod gte;
 mod interconnect;
 mod interrupts;
 mod joypad;
+mod mdec;
 mod memory;
 mod spu;
 mod timers;

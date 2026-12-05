@@ -161,8 +161,8 @@ impl CdRom {
             //     self.respond(15_000, 3, vec![s]);
             //     self.respond(1_000_000, 2, vec![0x02]);
             // }
-            0x06 => {
-                // ReadN
+            0x06 | 0x1B => {
+                // ReadN / ReadS
                 self.data.clear();
                 self.sector_timer = 0;
                 self.reading = true;
@@ -227,6 +227,32 @@ impl CdRom {
             0x1E => {
                 self.respond(15_000, 3, vec![s]);
                 self.respond(33_868_800, 2, vec![s]);
+            }
+            0x03 | 0x04 | 0x05 => {
+                // Play / Forward / Backward
+                self.reading = false;
+                self.stat = 0x82;
+                self.respond(15_000, 3, vec![s]);
+            }
+            0x07 => {
+                // Standby / MotorOn
+                self.stat = 0x02;
+                self.respond(15_000, 3, vec![s]);
+                self.respond(1_000_000, 2, vec![0x02]);
+            }
+            0x08 => {
+                // Stop
+                self.reading = false;
+                self.stat = 0x02;
+                self.respond(15_000, 3, vec![s]);
+                self.respond(1_000_000, 2, vec![0x02]);
+            }
+            0x0B => self.respond(15_000, 3, vec![s]),
+            0x1C => {
+                // Reset
+                self.reading = false;
+                self.stat = 0x02;
+                self.respond(15_000, 3, vec![s]);
             }
             _ => todo!("unhandled_cdrom_command_{:02x}_params_{:02x?}", cmd, params),
         }

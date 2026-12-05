@@ -4,6 +4,7 @@ use crate::{
     gpu::Gpu,
     interrupts::InterruptControl,
     joypad::Joypad,
+    mdec::Mdec,
     memory::{Bios, Ram},
     spu::Spu,
     timers::{SyncInfo, Timers},
@@ -19,6 +20,7 @@ pub struct Interconnect {
     cdrom: CdRom,
     joypad: Joypad,
     spu: Spu,
+    mdec: Mdec,
     mem_ctrl: [u32; 9],
     prev_vblank: bool,
     prev_dma_irq: bool,
@@ -47,6 +49,7 @@ impl Interconnect {
             cdrom: cdrom,
             joypad: joypad,
             spu: spu,
+            mdec: Mdec::new(),
             mem_ctrl: [
                 0x1f000000, 0x1f802000, 0x0013243f, 0x00003022, 0x0013243f, 0x200931e1, 0x00020843,
                 0x00070777, 0x00031125,
@@ -97,6 +100,10 @@ impl Interconnect {
 
         if let Some(offset) = map::JOYPAD.contains(abs_addr) {
             return self.joypad.load(offset);
+        }
+
+        if let Some(offset) = map::MDEC.contains(abs_addr) {
+            return Addressable::from_u32(self.mdec.load(offset));
         }
 
         if let Some(offset) = map::SYS_CONTROL.contains(abs_addr) {
@@ -175,6 +182,11 @@ impl Interconnect {
             return;
         }
 
+        if let Some(offset) = map::MDEC.contains(abs_addr) {
+            self.mdec.store(offset, val.as_u32());
+            return;
+        }
+
         todo!(
             "unhandled_store_into_address_{:08x}:_{:08x}",
             addr,
@@ -183,11 +195,10 @@ impl Interconnect {
     }
 
     fn dma_reg<T: Addressable>(&self, offset: u32) -> T {
-        if T::width() != AccessWidth::Word {
-            todo!("uhandled_DMA_read_at_{:x}", offset);
-        }
-        let major = (offset & 0x70) >> 4;
-        let minor = offset & 0xf;
+        let word_offset = offset & !3;
+        let shift = (offset & 3) * 8;
+        let major = (word_offset & 0x70) >> 4;
+        let minor = word_offset & 0xf;
 
         let res = match major {
             0..=6 => {
@@ -210,16 +221,22 @@ impl Interconnect {
             _ => todo!("uhandled_DMA_read_at_{:x}", offset),
         };
 
-        Addressable::from_u32(res)
+        Addressable::from_u32(res >> shift)
     }
 
     fn set_dma_reg<T: Addressable>(&mut self, offset: u32, val: T) {
-        if T::width() != AccessWidth::Word {
-            todo!("uhandled_DMA_write_at_{:x}", offset)
-        }
-        let major = (offset & 0x70) >> 4;
-        let minor = offset & 0xf;
-        let val = val.as_u32();
+        let word_offset = offset & !3;
+        let shift = (offset & 3) * 8;
+        let width_mask = match T::width() {
+            AccessWidth::Byte => 0xFFu32,
+            AccessWidth::HalfWord => 0xFFFF,
+            AccessWidth::Word => 0xFFFF_FFFF,
+        };
+        let mask = width_mask << shift;
+        let val = (val.as_u32() & width_mask) << shift;
+
+        let major = (word_offset & 0x70) >> 4;
+        let minor = word_offset & 0xf;
 
         let active_port = match major {
             0..=6 => {
@@ -227,9 +244,18 @@ impl Interconnect {
                 let channel = self.dma.channel_mut(port);
 
                 match minor {
-                    0 => channel.set_base(val),
-                    4 => channel.set_block_control(val),
-                    8 => channel.set_control(val),
+                    0 => {
+                        let merged = (channel.base() & !mask) | (val & mask);
+                        channel.set_base(merged);
+                    }
+                    4 => {
+                        let merged = (channel.block_control() & !mask) | (val & mask);
+                        channel.set_block_control(merged);
+                    }
+                    8 => {
+                        let merged = (channel.control() & !mask) | (val & mask);
+                        channel.set_control(merged);
+                    }
                     _ => todo!("uhandled_DMA_write_at_{:x}:_{:08x}", offset, val),
                 }
 
@@ -238,8 +264,14 @@ impl Interconnect {
 
             7 => {
                 match minor {
-                    0 => self.dma.set_control(val),
-                    4 => self.dma.set_interrupt(val),
+                    0 => {
+                        let merged = (self.dma.control() & !mask) | (val & mask);
+                        self.dma.set_control(merged);
+                    }
+                    4 => {
+                        let merged = (self.dma.interrupt() & !mask) | (val & mask);
+                        self.dma.set_interrupt(merged);
+                    }
                     _ => todo!("uhandled_DMA_write_at_{:x}:_{:08x}", offset, val),
                 }
 
@@ -297,6 +329,7 @@ impl Interconnect {
 
                     match port {
                         Port::Gpu => self.gpu.gp0(src_word),
+                        Port::MdecIn => self.mdec.write_word(src_word),
                         Port::Spu => self.spu.dma_write(src_word),
                         _ => todo!("unhandled_DMA_destination_port_{}", port as u8),
                     }
@@ -315,6 +348,7 @@ impl Interconnect {
                             }
                             w
                         }
+                        Port::MdecOut => self.mdec.read_word(),
                         Port::Spu => self.spu.dma_read(),
                         _ => todo!("unhandled_DMA_source_port_{}", port as u8),
                     };
@@ -475,6 +509,8 @@ mod map {
     pub const CDROM: Range = Range(0x1f801800, 4);
 
     pub const JOYPAD: Range = Range(0x1f801040, 16);
+
+    pub const MDEC: Range = Range(0x1f801820, 8);
 }
 
 #[derive(PartialEq, Eq, Debug)]
