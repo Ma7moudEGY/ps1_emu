@@ -21,6 +21,7 @@ mod interconnect;
 mod interrupts;
 mod joypad;
 mod memory;
+mod spu;
 mod timers;
 
 const CYCLES_PER_FRAME: u32 = 33868800 / 60;
@@ -38,6 +39,7 @@ struct App {
     cpu: cpu::Cpu,
     renderer: Option<Renderer>,
     cycles: u32,
+    frames: u32,
 }
 
 impl App {
@@ -60,7 +62,10 @@ impl App {
             renderer.request_redraw();
         }
 
-        //  self.cpu.dump_loop();
+        self.frames += 1;
+        if self.frames % 300 == 0 {
+            self.cpu.dump_pc();
+        }
     }
 }
 
@@ -152,6 +157,7 @@ fn main() {
     };
     let cdrom = cdrom::CdRom::new(disc);
     let joypad = joypad::Joypad::new();
+    let spu = spu::Spu::new();
     let inter = interconnect::Interconnect::new(
         bios,
         ram,
@@ -161,6 +167,7 @@ fn main() {
         timers,
         cdrom,
         joypad,
+        spu,
     );
     let cpu = cpu::Cpu::new(inter);
 
@@ -169,6 +176,7 @@ fn main() {
         cpu,
         renderer: None,
         cycles: 0,
+        frames: 0,
     };
 
     event_loop

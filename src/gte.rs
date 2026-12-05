@@ -87,16 +87,100 @@ impl Gte {
         match op {
             0x01 => self.rtps(sf, lm),
             0x06 => self.nclip(),
+            0x13 => self.ncds(sf, lm),
             0x2d => self.avsz3(),
             0x2e => self.avsz4(),
+            0x30 => self.rtpt(sf, lm),
             _ => todo!("unhandled_gte_command_{:02x}", op),
         }
     }
 
+    fn ncds(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+
+        let vxy = self.data[0];
+        let (vx, vy, vz) = (
+            Self::se16_i(vxy) as i64,
+            Self::se16_hi_i(vxy) as i64,
+            Self::se16_i(self.data[1]) as i64,
+        );
+
+        let mac1 = self.ctrl_s16(8) as i64 * vx
+            + self.ctrl_s16_hi(8) as i64 * vy
+            + self.ctrl_s16(9) as i64 * vz;
+        let mac2 = self.ctrl_s16_hi(9) as i64 * vx
+            + self.ctrl_s16(10) as i64 * vy
+            + self.ctrl_s16_hi(10) as i64 * vz;
+        let mac3 = self.ctrl_s16(11) as i64 * vx
+            + self.ctrl_s16_hi(11) as i64 * vy
+            + self.ctrl_s16(12) as i64 * vz;
+        self.set_mac_ir(mac1, mac2, mac3, shr, lm);
+
+        let (i1, i2, i3) = (self.ir(1), self.ir(2), self.ir(3));
+        let mac1 = self.ctrl_s32(13) as i64 * 0x1000
+            + self.ctrl_s16(16) as i64 * i1
+            + self.ctrl_s16_hi(16) as i64 * i2
+            + self.ctrl_s16(17) as i64 * i3;
+        let mac2 = self.ctrl_s32(14) as i64 * 0x1000
+            + self.ctrl_s16_hi(17) as i64 * i1
+            + self.ctrl_s16(18) as i64 * i2
+            + self.ctrl_s16_hi(18) as i64 * i3;
+        let mac3 = self.ctrl_s32(15) as i64 * 0x1000
+            + self.ctrl_s16(19) as i64 * i1
+            + self.ctrl_s16_hi(19) as i64 * i2
+            + self.ctrl_s16(20) as i64 * i3;
+        self.set_mac_ir(mac1, mac2, mac3, shr, lm);
+
+        let rgba = self.data[6];
+        let (r, g, b) = (
+            (rgba & 0xff) as i64,
+            ((rgba >> 8) & 0xff) as i64,
+            ((rgba >> 16) & 0xff) as i64,
+        );
+        let m1 = (r * self.ir(1)) << 4;
+        let m2 = (g * self.ir(2)) << 4;
+        let m3 = (b * self.ir(3)) << 4;
+
+        let ir0 = self.ir(0);
+        self.set_mac_ir(
+            (self.ctrl_s32(21) as i64 * 0x1000) - m1,
+            (self.ctrl_s32(22) as i64 * 0x1000) - m2,
+            (self.ctrl_s32(23) as i64 * 0x1000) - m3,
+            shr,
+            false,
+        );
+        let (d1, d2, d3) = (self.ir(1), self.ir(2), self.ir(3));
+
+        self.set_mac_ir(d1 * ir0 + m1, d2 * ir0 + m2, d3 * ir0 + m3, shr, lm);
+
+        let clamp = |v: i64| v.clamp(0, 0xff) as u32;
+        let rgb = clamp(self.data[25] as i32 as i64 >> 4)
+            | clamp(self.data[26] as i32 as i64 >> 4) << 8
+            | clamp(self.data[27] as i32 as i64 >> 4) << 16
+            | (rgba & 0xff00_0000);
+
+        self.data[20] = self.data[21];
+        self.data[21] = self.data[22];
+        self.data[22] = rgb;
+    }
+
+    fn rtpt(&mut self, sf: bool, lm: bool) {
+        self.rtps_vertex(0, sf, lm);
+        self.rtps_vertex(1, sf, lm);
+        self.rtps_vertex(2, sf, lm);
+    }
+
     fn rtps(&mut self, sf: bool, lm: bool) {
-        let vx = Self::se16_i(self.data[0]) as i64;
-        let vy = Self::se16_hi_i(self.data[0]) as i64;
-        let vz = Self::se16_i(self.data[1]) as i64;
+        self.rtps_vertex(0, sf, lm);
+    }
+
+    fn rtps_vertex(&mut self, v: usize, sf: bool, lm: bool) {
+        let vxy = self.data[v * 2];
+        let vz_reg = self.data[v * 2 + 1];
+
+        let vx = Self::se16_i(vxy) as i64;
+        let vy = Self::se16_hi_i(vxy) as i64;
+        let vz = Self::se16_i(vz_reg) as i64;
 
         let mac1 = (self.control[5] as i32 as i64) * 0x1000
             + self.ctrl_s16(0) as i64 * vx
@@ -181,8 +265,7 @@ impl Gte {
         let sx2 = Self::se16_i(self.data[14]) as i64;
         let sy2 = Self::se16_hi_i(self.data[14]) as i64;
 
-        let mac0 = sx0 * sy1 + sx1 * sy2 + sx2 * sy0
-            - sx0 * sy2 - sx1 * sy0 - sx2 * sy1;
+        let mac0 = sx0 * sy1 + sx1 * sy2 + sx2 * sy0 - sx0 * sy2 - sx1 * sy0 - sx2 * sy1;
 
         self.data[24] = mac0 as u32;
         self.set_mac0_flag(mac0);
@@ -296,5 +379,27 @@ impl Gte {
 
     fn se16_hi_i(v: u32) -> i32 {
         (v >> 16) as u16 as i16 as i32
+    }
+
+    fn ir(&self, n: u32) -> i64 {
+        self.data[8 + n as usize] as u16 as i16 as i64
+    }
+
+    fn set_mac_ir(&mut self, mac1: i64, mac2: i64, mac3: i64, shr: u32, lm: bool) {
+        self.set_mac_flag(1, mac1);
+        self.set_mac_flag(2, mac2);
+        self.set_mac_flag(3, mac3);
+
+        self.data[25] = (mac1 >> shr) as u32;
+        self.data[26] = (mac2 >> shr) as u32;
+        self.data[27] = (mac3 >> shr) as u32;
+
+        let ir1 = self.saturate_ir(1, mac1 >> shr, lm);
+        let ir2 = self.saturate_ir(2, mac2 >> shr, lm);
+        let ir3 = self.saturate_ir(3, mac3 >> shr, lm);
+
+        self.data[9] = ir1 as i16 as u16 as u32;
+        self.data[10] = ir2 as i16 as u16 as u32;
+        self.data[11] = ir3 as i16 as u16 as u32;
     }
 }

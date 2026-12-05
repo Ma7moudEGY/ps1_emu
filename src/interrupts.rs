@@ -37,4 +37,8 @@ impl InterruptControl {
     pub fn pending(&self) -> bool {
         self.status & self.mask != 0
     }
+
+    pub fn debug(&self) -> (u32, u32) {
+        (self.status, self.mask)
+    }
 }

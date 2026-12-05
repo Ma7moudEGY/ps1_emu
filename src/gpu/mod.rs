@@ -56,6 +56,7 @@ pub struct Gpu {
     vram: Box<[u16]>,
     transfer: RefCell<Transfer>,
     pending_draws: Vec<PendingDraw>,
+    hblanks: u32,
 }
 
 impl Gpu {
@@ -108,6 +109,7 @@ impl Gpu {
             vram: vec![0u16; 1024 * 512].into_boxed_slice(),
             transfer: RefCell::new(Transfer::new()),
             pending_draws: vec![],
+            hblanks: 0,
         }
     }
 
@@ -185,7 +187,7 @@ impl Gpu {
         r |= 1 << 28;
 
         r |= (self.dma_dir as u32) << 29;
-        r |= (self.in_vblank as u32) << 31;
+        r |= (((self.scanline & 1) == 1 && !self.in_vblank) as u32) << 31;
 
         let dma_request = match self.dma_dir {
             DmaDirection::Off => 0,
@@ -197,6 +199,28 @@ impl Gpu {
         r |= dma_request << 25;
 
         r
+    }
+
+    pub fn take_hblanks(&mut self) -> u32 {
+        std::mem::take(&mut self.hblanks)
+    }
+
+    pub fn in_hblank(&self) -> bool {
+        self.cycles >= CYCLES_PER_SCANLINE * 4 / 5
+    }
+
+    pub fn dot_divisor(&self) -> u32 {
+        let s = self.status();
+        if s & (1 << 16) != 0 {
+            7 // 368 wide
+        } else {
+            match (s >> 17) & 3 {
+                0 => 10,
+                1 => 8,
+                2 => 5,
+                _ => 4,
+            }
+        }
     }
 
     pub fn gp0(&mut self, val: u32) {
@@ -1372,6 +1396,7 @@ impl Gpu {
         while self.cycles >= CYCLES_PER_SCANLINE {
             self.cycles -= CYCLES_PER_SCANLINE;
             self.scanline += 1;
+            self.hblanks += 1;
 
             if self.scanline >= scanline_limit {
                 self.scanline = 0;

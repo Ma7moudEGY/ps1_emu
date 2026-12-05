@@ -73,10 +73,21 @@ impl Cpu {
         (self.pc, self.regs[9], self.regs[31], self.sr)
     }
 
-    pub fn dump_loop(&mut self) {
-        for a in (0x45b0u32..0x45e0).step_by(4) {
+    pub fn dump_pc(&mut self) {
+        let pc = self.pc;
+        let (stat, mask) = self.inter.irq_debug();
+        println!(
+            "---- pc {:08x} sr {:08x} cause {:08x} I_STAT {:03x} I_MASK {:03x}",
+            pc, self.sr, self.cause, stat, mask
+        );
+        for a in (pc.wrapping_sub(0x10)..pc.wrapping_add(0x30)).step_by(4) {
             let w: u32 = self.inter.load(a);
-            println!("{:08x}: {:08x}", a, w);
+            println!(
+                "{:08x}: {:08x}{}",
+                a,
+                w,
+                if a == pc { "   <--" } else { "" }
+            );
         }
         println!("regs {:08x?}", self.regs);
     }

@@ -5,7 +5,8 @@ use crate::{
     interrupts::InterruptControl,
     joypad::Joypad,
     memory::{Bios, Ram},
-    timers::Timers,
+    spu::Spu,
+    timers::{SyncInfo, Timers},
 };
 
 pub struct Interconnect {
@@ -17,6 +18,8 @@ pub struct Interconnect {
     timers: Timers,
     cdrom: CdRom,
     joypad: Joypad,
+    spu: Spu,
+    mem_ctrl: [u32; 9],
     prev_vblank: bool,
     prev_dma_irq: bool,
     prev_cdrom_irq: bool,
@@ -32,6 +35,7 @@ impl Interconnect {
         timers: Timers,
         cdrom: CdRom,
         joypad: Joypad,
+        spu: Spu,
     ) -> Self {
         Interconnect {
             bios: bios,
@@ -42,6 +46,11 @@ impl Interconnect {
             timers: timers,
             cdrom: cdrom,
             joypad: joypad,
+            spu: spu,
+            mem_ctrl: [
+                0x1f000000, 0x1f802000, 0x0013243f, 0x00003022, 0x0013243f, 0x200931e1, 0x00020843,
+                0x00070777, 0x00031125,
+            ],
             prev_vblank: false,
             prev_dma_irq: false,
             prev_cdrom_irq: false,
@@ -74,9 +83,8 @@ impl Interconnect {
             return self.timers.load(offset);
         }
 
-        if let Some(_) = map::SPU.contains(abs_addr) {
-            // println!("unhandled_read_from_SPU_register_{:08x}", abs_addr);
-            return Addressable::from_u32(0);
+        if let Some(offset) = map::SPU.contains(abs_addr) {
+            return self.spu.load(offset);
         }
 
         if let Some(_) = map::EXPANSION_1.contains(abs_addr) {
@@ -89,6 +97,12 @@ impl Interconnect {
 
         if let Some(offset) = map::JOYPAD.contains(abs_addr) {
             return self.joypad.load(offset);
+        }
+
+        if let Some(offset) = map::SYS_CONTROL.contains(abs_addr) {
+            let index = (offset / 4) as usize;
+            let shift = (offset % 4) * 8;
+            return Addressable::from_u32(self.mem_ctrl[index] >> shift);
         }
 
         todo!("unhandled_load_32_at_address_{:08x}", addr);
@@ -119,7 +133,7 @@ impl Interconnect {
         }
 
         if let Some(offset) = map::SPU.contains(abs_addr) {
-            // println!("unhandled_write_to_SPU_register_{:x}", offset);
+            self.spu.store(offset, val);
             return;
         }
 
@@ -129,20 +143,14 @@ impl Interconnect {
         }
 
         if let Some(offset) = map::SYS_CONTROL.contains(abs_addr) {
-            match offset {
-                0 => {
-                    if val.as_u32() != 0x1f000000 {
-                        todo!("bad_expansion_1_base_address");
-                    }
+            if T::width() == AccessWidth::Word {
+                let index = (offset / 4) as usize;
+                match offset {
+                    0 if val.as_u32() != 0x1f000000 => todo!("bad_expansion_1_base_address"),
+                    4 if val.as_u32() != 0x1f802000 => todo!("bad_expansion_2_base_address"),
+                    _ => {}
                 }
-
-                4 => {
-                    if val.as_u32() != 0x1f802000 {
-                        todo!("bad_expansion_2_base_address");
-                    }
-                }
-
-                _ => println!("unhandled_write_to_SYS_CONTROL_register"),
+                self.mem_ctrl[index] = val.as_u32();
             }
             return;
         }
@@ -280,6 +288,7 @@ impl Interconnect {
 
                     match port {
                         Port::Gpu => self.gpu.gp0(src_word),
+                        Port::Spu => self.spu.dma_write(src_word),
                         _ => todo!("unhandled_DMA_destination_port_{}", port as u8),
                     }
                 }
@@ -297,6 +306,7 @@ impl Interconnect {
                             }
                             w
                         }
+                        Port::Spu => self.spu.dma_read(),
                         _ => todo!("unhandled_DMA_source_port_{}", port as u8),
                     };
 
@@ -363,7 +373,15 @@ impl Interconnect {
         }
         self.prev_vblank = self.gpu.in_vblank;
 
-        let timer_irqs = self.timers.sync(cycles);
+        let info = SyncInfo {
+            cycles,
+            hblanks: self.gpu.take_hblanks(),
+            in_hblank: self.gpu.in_hblank(),
+            in_vblank: self.gpu.in_vblank,
+            dot_div: self.gpu.dot_divisor(),
+        };
+        let timer_irqs = self.timers.sync(&info);
+
         for n in 0..3 {
             if timer_irqs & (1 << n) != 0 {
                 self.interrupt_control.raise(4 + n);
@@ -385,6 +403,10 @@ impl Interconnect {
 
     pub fn interrupt_pending(&self) -> bool {
         self.interrupt_control.pending()
+    }
+
+    pub fn irq_debug(&self) -> (u32, u32) {
+        self.interrupt_control.debug()
     }
 }
 
