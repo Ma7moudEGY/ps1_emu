@@ -177,7 +177,7 @@ impl Interconnect {
 
         todo!(
             "unhandled_store_into_address_{:08x}:_{:08x}",
-            abs_addr,
+            addr,
             val.as_u32()
         );
     }

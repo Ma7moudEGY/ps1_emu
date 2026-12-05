@@ -87,7 +87,9 @@ impl Gte {
         match op {
             0x01 => self.rtps(sf, lm),
             0x06 => self.nclip(),
+            0x12 => self.mvmva(cmd, sf, lm),
             0x13 => self.ncds(sf, lm),
+            0x16 => self.ncdt(sf, lm),
             0x2d => self.avsz3(),
             0x2e => self.avsz4(),
             0x30 => self.rtpt(sf, lm),
@@ -95,14 +97,14 @@ impl Gte {
         }
     }
 
-    fn ncds(&mut self, sf: bool, lm: bool) {
+    fn ncds_vertex(&mut self, v: usize, sf: bool, lm: bool) {
         let shr = if sf { 12 } else { 0 };
 
-        let vxy = self.data[0];
+        let vxy = self.data[v * 2];
         let (vx, vy, vz) = (
             Self::se16_i(vxy) as i64,
             Self::se16_hi_i(vxy) as i64,
-            Self::se16_i(self.data[1]) as i64,
+            Self::se16_i(self.data[v * 2 + 1]) as i64,
         );
 
         let mac1 = self.ctrl_s16(8) as i64 * vx
@@ -162,6 +164,16 @@ impl Gte {
         self.data[20] = self.data[21];
         self.data[21] = self.data[22];
         self.data[22] = rgb;
+    }
+
+    fn ncds(&mut self, sf: bool, lm: bool) {
+        self.ncds_vertex(0, sf, lm);
+    }
+
+    fn ncdt(&mut self, sf: bool, lm: bool) {
+        self.ncds_vertex(0, sf, lm);
+        self.ncds_vertex(1, sf, lm);
+        self.ncds_vertex(2, sf, lm);
     }
 
     fn rtpt(&mut self, sf: bool, lm: bool) {
@@ -292,6 +304,70 @@ impl Gte {
         self.data[7] = self.saturate_sz(mac0 >> 12) as u32;
     }
 
+    fn mvmva(&mut self, cmd: u32, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        let mx = ((cmd >> 17) & 3) as usize;
+        let vsel = ((cmd >> 15) & 3) as usize;
+        let cv = ((cmd >> 13) & 3) as usize;
+
+        let (vx, vy, vz) = match vsel {
+            3 => (self.ir(1), self.ir(2), self.ir(3)),
+            v => {
+                let vxy = self.data[v * 2];
+                (
+                    Self::se16_i(vxy) as i64,
+                    Self::se16_hi_i(vxy) as i64,
+                    Self::se16_i(self.data[v * 2 + 1]) as i64,
+                )
+            }
+        };
+
+        let m = self.matrix(mx);
+
+        let t = match cv {
+            0 => (
+                self.ctrl_s32(5) as i64,
+                self.ctrl_s32(6) as i64,
+                self.ctrl_s32(7) as i64,
+            ),
+            1 => (
+                self.ctrl_s32(13) as i64,
+                self.ctrl_s32(14) as i64,
+                self.ctrl_s32(15) as i64,
+            ),
+            2 => (
+                self.ctrl_s32(21) as i64,
+                self.ctrl_s32(22) as i64,
+                self.ctrl_s32(23) as i64,
+            ),
+            _ => (0, 0, 0),
+        };
+
+        if cv == 2 {
+            // Hardware bug: T and the M(i,0)*Vx term never reach MAC. They still
+            // drive the IR saturation flags, then get overwritten.
+            let _ = self.saturate_ir(1, (t.0 * 0x1000 + m[0] * vx) >> shr, false);
+            let _ = self.saturate_ir(2, (t.1 * 0x1000 + m[3] * vx) >> shr, false);
+            let _ = self.saturate_ir(3, (t.2 * 0x1000 + m[6] * vx) >> shr, false);
+
+            self.set_mac_ir(
+                m[1] * vy + m[2] * vz,
+                m[4] * vy + m[5] * vz,
+                m[7] * vy + m[8] * vz,
+                shr,
+                lm,
+            );
+        } else {
+            self.set_mac_ir(
+                t.0 * 0x1000 + m[0] * vx + m[1] * vy + m[2] * vz,
+                t.1 * 0x1000 + m[3] * vx + m[4] * vy + m[5] * vz,
+                t.2 * 0x1000 + m[6] * vx + m[7] * vy + m[8] * vz,
+                shr,
+                lm,
+            );
+        }
+    }
+
     fn set_mac_flag(&mut self, n: u32, value: i64) {
         if value > MAC_MAX {
             self.control[31] |= 1 << (30 - (n - 1));
@@ -401,5 +477,32 @@ impl Gte {
         self.data[9] = ir1 as i16 as u16 as u32;
         self.data[10] = ir2 as i16 as u16 as u32;
         self.data[11] = ir3 as i16 as u16 as u32;
+    }
+
+    fn matrix(&self, mx: usize) -> [i64; 9] {
+        let m = match mx {
+            0 => 0,  // RT
+            1 => 8,  // LLM
+            2 => 16, // LCM
+            _ => {
+                // hardware bug: garbage matrix built from RGBC and RT
+                let r = (((self.data[6] & 0xff) << 4) as u16 as i16) as i64;
+                let rt13 = self.ctrl_s16(1) as i64;
+                let rt22 = self.ctrl_s16(2) as i64;
+                return [-r, r, self.ir(0), rt13, rt13, rt13, rt22, rt22, rt22];
+            }
+        };
+
+        [
+            self.ctrl_s16(m) as i64,
+            self.ctrl_s16_hi(m) as i64,
+            self.ctrl_s16(m + 1) as i64,
+            self.ctrl_s16_hi(m + 1) as i64,
+            self.ctrl_s16(m + 2) as i64,
+            self.ctrl_s16_hi(m + 2) as i64,
+            self.ctrl_s16(m + 3) as i64,
+            self.ctrl_s16_hi(m + 3) as i64,
+            self.ctrl_s16(m + 4) as i64,
+        ]
     }
 }

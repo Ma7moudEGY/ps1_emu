@@ -465,7 +465,8 @@ pub(super) fn op_sllv(cpu: &mut Cpu, instruction: Instruction) {
 
     let v = cpu.reg(t) << (cpu.reg(s) & 0x1f);
 
-    cpu.load = (d, v);
+    // cpu.load = (d, v);
+    cpu.set_reg(d, v);
 }
 
 pub(super) fn op_lh(cpu: &mut Cpu, instruction: Instruction) {
@@ -508,7 +509,8 @@ pub(super) fn op_srlv(cpu: &mut Cpu, instruction: Instruction) {
 
     let v = cpu.reg(t) >> (cpu.reg(s) & 0x1f);
 
-    cpu.load = (d, v);
+    // cpu.load = (d, v);
+    cpu.set_reg(d, v);
 }
 
 pub(super) fn op_multu(cpu: &mut Cpu, instruction: Instruction) {

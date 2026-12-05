@@ -57,6 +57,7 @@ pub struct Gpu {
     transfer: RefCell<Transfer>,
     pending_draws: Vec<PendingDraw>,
     hblanks: u32,
+    read_reg: u32,
 }
 
 impl Gpu {
@@ -110,6 +111,7 @@ impl Gpu {
             transfer: RefCell::new(Transfer::new()),
             pending_draws: vec![],
             hblanks: 0,
+            read_reg: 0,
         }
     }
 
@@ -251,6 +253,7 @@ impl Gpu {
                 0x74..=0x77 => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
                 0x78..=0x7b => (2, Gpu::gp0_rectangle as fn(&mut Gpu)),
                 0x7c..=0x7f => (3, Gpu::gp0_rectangle as fn(&mut Gpu)),
+                0x80 => (4, Gpu::gp0_vram_copy as fn(&mut Gpu)),
                 0xa0 => (3, Gpu::gp0_image_load as fn(&mut Gpu)),
                 0xc0 => (3, Gpu::gp0_image_store as fn(&mut Gpu)),
                 0xe1 => (1, Gpu::gp0_draw_mode as fn(&mut Gpu)),
@@ -1196,6 +1199,52 @@ impl Gpu {
         self.vram[i] = (color & 0x7fff) | mask;
     }
 
+    fn gp0_vram_copy(&mut self) {
+        self.flush();
+
+        let src = self.gp0_command[1];
+        let dst = self.gp0_command[2];
+        let size = self.gp0_command[3];
+
+        let src_x = (src & 0x3ff) as usize;
+        let src_y = ((src >> 16) & 0x1ff) as usize;
+        let dst_x = (dst & 0x3ff) as usize;
+        let dst_y = ((dst >> 16) & 0x1ff) as usize;
+
+        let w = match (size & 0x3ff) as usize {
+            0 => 0x400,
+            n => n,
+        };
+        
+        let h = match ((size >> 16) & 0x1ff) as usize {
+            0 => 0x200,
+            n => n,
+        };
+
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let sx = (src_x + x) & 0x3ff;
+                let sy = (src_y + y) & 0x1ff;
+                pixels.push(self.vram[sy * 1024 + sx]);
+            }
+        }
+
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (dst_x + x) & 0x3ff;
+                let dy = (dst_y + y) & 0x1ff;
+                let i = dy * 1024 + dx;
+
+                if self.preserve_masked_pixels && self.vram[i] & 0x8000 != 0 {
+                    continue;
+                }
+
+                self.vram[i] = pixels[y * w + x];
+            }
+        }
+    }
+
     pub fn gp1(&mut self, val: u32) {
         let opcode = (val >> 24) & 0xff;
 
@@ -1209,6 +1258,7 @@ impl Gpu {
             0x06 => self.gp1_display_horizontal_range(val),
             0x07 => self.gp1_display_vertical_range(val),
             0x08 => self.gp1_display_mode(val),
+            0x10..=0x1f => self.gp1_get_info(val),
             _ => todo!("unhandled_GP1_command_{:08x}", val),
         }
     }
@@ -1319,6 +1369,30 @@ impl Gpu {
         self.gp0_mode = Gp0Mode::Command;
     }
 
+    fn gp1_get_info(&mut self, val: u32) {
+        self.read_reg = match val & 0xffffff {
+            2 => {
+                (self.texture_window_x_mask as u32 & 0x1f)
+                    | ((self.texture_window_y_mask as u32 & 0x1f) << 5)
+                    | ((self.texture_window_x_offset as u32 & 0x1f) << 10)
+                    | ((self.texture_window_y_offset as u32 & 0x1f) << 15)
+            }
+            3 => {
+                (self.drawing_area_left as u32 & 0x3ff)
+                    | ((self.drawing_area_top as u32 & 0x3ff) << 10)
+            }
+            4 => {
+                (self.drawing_area_right as u32 & 0x3ff)
+                    | ((self.drawing_area_bottom as u32 & 0x3ff) << 10)
+            }
+            5 => {
+                (self.drawing_x_offset as u32 & 0x7ff)
+                    | ((self.drawing_y_offset as u32 & 0x7ff) << 11)
+            }
+            _ => self.read_reg,
+        };
+    }
+
     fn apply_draw_offset(&self, p: Position) -> Position {
         Position {
             x: p.x.wrapping_add(self.drawing_x_offset),
@@ -1327,6 +1401,10 @@ impl Gpu {
     }
 
     fn read(&self) -> u32 {
+        if self.transfer_offset().is_none() {
+            return self.read_reg;
+        }
+
         let lo = match self.transfer_offset() {
             Some(i) => {
                 let v = self.vram[i] as u32;
