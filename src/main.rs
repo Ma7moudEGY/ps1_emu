@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use winit::{
     application::ApplicationHandler,
@@ -9,6 +10,7 @@ use winit::{
 
 use crate::{frontend::video::Renderer, interconnect::Interconnect};
 
+mod audio;
 mod cdrom;
 mod cop0;
 mod cpu;
@@ -26,6 +28,8 @@ mod spu;
 mod timers;
 
 const CYCLES_PER_FRAME: u32 = 33868800 / 60;
+/// One PSX video frame (60 Hz), independent of the display refresh rate.
+const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
 #[macro_export]
 macro_rules! trace {
@@ -39,8 +43,12 @@ macro_rules! trace {
 struct App {
     cpu: cpu::Cpu,
     renderer: Option<Renderer>,
+    audio: Option<audio::AudioOutput>,
     cycles: u32,
     frames: u32,
+    accumulator: Duration,
+    last_tick: Instant,
+    first_tick: Instant,
 }
 
 impl App {
@@ -58,14 +66,46 @@ impl App {
             }
         }
 
-        if let Some(renderer) = &mut self.renderer {
-            self.cpu.interconnect_mut().gpu_mut().render(renderer);
-            renderer.request_redraw();
+        let samples = self.cpu.interconnect_mut().spu_take_samples();
+        if let Some(audio) = &mut self.audio {
+            audio.push(&samples);
         }
 
         self.frames += 1;
         if self.frames % 300 == 0 {
             self.cpu.dump_pc();
+        }
+        if std::env::var_os("PS1_TIMING").is_some() && self.frames % 120 == 0 {
+            eprintln!(
+                "timing frames={} elapsed={:.2} fps={:.2}",
+                self.frames,
+                self.first_tick.elapsed().as_secs_f64(),
+                self.frames as f64 / self.first_tick.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    /// Runs however many emulated frames are due at this point in real time.
+    /// This keeps the game and the SPU at 60 Hz no matter the monitor refresh
+    /// rate, which avoids both fast-forwarded music and dropped audio samples.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        self.accumulator += now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+
+        // Don't try to catch up more than a few frames after a stall.
+        if self.accumulator > Duration::from_millis(250) {
+            self.accumulator = Duration::from_millis(250);
+        }
+
+        while self.accumulator >= FRAME_TIME {
+            self.accumulator -= FRAME_TIME;
+            self.run_frame();
+        }
+
+        if let Some(renderer) = &mut self.renderer {
+            self.cpu.interconnect_mut().gpu_mut().render(renderer);
+            renderer.request_redraw();
         }
     }
 }
@@ -98,7 +138,7 @@ impl ApplicationHandler for App {
                     renderer.resize();
                 }
             }
-            WindowEvent::RedrawRequested => self.run_frame(),
+            WindowEvent::RedrawRequested => self.tick(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
@@ -173,11 +213,16 @@ fn main() {
     let cpu = cpu::Cpu::new(inter);
 
     let event_loop = EventLoop::new().expect("failed_to_create_event_loop");
+    let now = Instant::now();
     let mut app = App {
         cpu,
         renderer: None,
+        audio: audio::AudioOutput::new(),
         cycles: 0,
         frames: 0,
+        accumulator: Duration::ZERO,
+        last_tick: now,
+        first_tick: now,
     };
 
     event_loop

@@ -421,9 +421,14 @@ impl Interconnect {
         &mut self.joypad
     }
 
+    pub fn spu_take_samples(&mut self) -> Vec<f32> {
+        self.spu.take_output()
+    }
+
     pub fn sync(&mut self, cycles: u32) {
         self.gpu.sync(cycles);
         self.cdrom.sync(cycles);
+        self.spu.sync(cycles);
 
         if self.gpu.in_vblank && !self.prev_vblank {
             self.interrupt_control.raise(0);
