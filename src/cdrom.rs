@@ -19,6 +19,8 @@ pub struct CdRom {
     disc: Option<Disc>,
     lba: u32,
     mode: u8,
+    filter_file: u8,
+    filter_channel: u8,
     reading: bool,
     data: VecDeque<u8>,
     sector_timer: u32,
@@ -39,6 +41,8 @@ impl CdRom {
             disc: disc,
             lba: 0,
             mode: 0,
+            filter_file: 0,
+            filter_channel: 0,
             reading: false,
             data: VecDeque::new(),
             sector_timer: 0,
@@ -183,6 +187,12 @@ impl CdRom {
                 self.respond(900_000, 2, vec![0x02]);
             }
             0x0C => self.respond(15_000, 3, vec![s]),
+            0x0D => {
+                // Setfilter file, channel
+                self.filter_file = params.first().copied().unwrap_or(0);
+                self.filter_channel = params.get(1).copied().unwrap_or(0);
+                self.respond(15_000, 3, vec![s]);
+            }
             0x0E => {
                 self.mode = params.first().copied().unwrap_or(0);
                 self.respond(15_000, 3, vec![s]);
@@ -284,7 +294,19 @@ impl CdRom {
                 // mode bit 5: whole sector (0x924 bytes) instead of 2048 data bytes
                 let whole = self.mode & 0x20 != 0;
 
-                if let Some(sec) = self.disc.as_ref().and_then(|d| d.sector(self.lba, whole)) {
+                let sub = self.disc.as_ref().and_then(|d| d.subheader(self.lba));
+                let filtered = self.mode & 0x08 != 0
+                    && sub.map_or(false, |sh| sh[2] & 0x04 != 0)
+                    && sub.map_or(false, |sh| {
+                        sh[0] != self.filter_file || sh[1] != self.filter_channel
+                    });
+
+                if filtered {
+                    // ADPCM sector for a different file/channel: consume it, no INT1.
+                    self.lba += 1;
+                } else if let Some(sec) =
+                    self.disc.as_ref().and_then(|d| d.sector(self.lba, whole))
+                {
                     self.data = sec.into_iter().collect();
                     self.int_flags = 1; // INT1
                     self.result = VecDeque::from([self.stat]); // INT1 returns stat
@@ -527,6 +549,16 @@ impl Disc {
             .iter()
             .find(|t| t.number == number)
             .map(|t| t.start_lba)
+    }
+
+    pub fn subheader(&self, lba: u32) -> Option<[u8; 4]> {
+        let track = self.tracks.iter().rev().find(|t| lba >= t.start_lba)?;
+        if track.mode == TrackMode::Audio || self.sector_size != 2352 {
+            return None;
+        }
+        let rel = (lba - track.start_lba) as usize;
+        let sec = track.file_offset as usize + rel * self.sector_size;
+        self.data.get(sec + 16..sec + 20)?.try_into().ok()
     }
 
     pub fn sector(&self, lba: u32, raw_2340: bool) -> Option<Vec<u8>> {
