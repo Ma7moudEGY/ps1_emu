@@ -270,14 +270,23 @@ impl Interconnect {
 
         let mut addr = channel.base();
 
-        let mut remsz = if port == Port::CdRom {
-            (self.cdrom.data_len() / 4) as u32
-        } else {
-            match channel.transfer_size() {
-                Some(n) => n,
-                None => panic!("couldn't_figure_out_DMA_block_transfer_size"),
-            }
+        // let mut remsz = if port == Port::CdRom {
+        //     (self.cdrom.data_len() / 4) as u32
+        // } else {
+        //     match channel.transfer_size() {
+        //         Some(n) => n,
+        //         None => panic!("couldn't_figure_out_DMA_block_transfer_size"),
+        //     }
+        // };
+
+        let mut remsz = match channel.transfer_size() {
+            Some(n) => n,
+            None => panic!("couldn't_figure_out_DMA_block_transfer_size"),
         };
+
+        if port == Port::CdRom {
+            // trace removed
+        }
 
         while remsz > 0 {
             let cur_addr = addr & 0x1ffffc;
@@ -358,6 +367,10 @@ impl Interconnect {
 
     pub fn gpu_mut(&mut self) -> &mut Gpu {
         &mut self.gpu
+    }
+
+    pub fn gpu_draw_count(&self) -> u64 {
+        self.gpu.draw_count()
     }
 
     pub fn joypad_mut(&mut self) -> &mut Joypad {

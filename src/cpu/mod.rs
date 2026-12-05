@@ -80,6 +80,15 @@ impl Cpu {
             "---- pc {:08x} sr {:08x} cause {:08x} I_STAT {:03x} I_MASK {:03x}",
             pc, self.sr, self.cause, stat, mask
         );
+        let vsync: u32 = self.inter.load(0x8007d7e4);
+        let tgt: u32 = self.inter.load(0x800e1f70);
+        let cnt: u32 = self.inter.load(0x800e1f74);
+        let frame: u32 = self.inter.load(0x8007d7e0);
+        let draws = self.inter.gpu_draw_count();
+        println!(
+            "---- vsync_counter {:08x} tgt {:08x} cnt {:08x} frame {:08x} gpu_draws {}",
+            vsync, tgt, cnt, frame, draws
+        );
         for a in (pc.wrapping_sub(0x10)..pc.wrapping_add(0x30)).step_by(4) {
             let w: u32 = self.inter.load(a);
             println!(
@@ -111,7 +120,7 @@ impl Cpu {
             return 1;
         }
 
-        if self.sr & 1 != 0 && self.inter.interrupt_pending() {
+        if self.sr & 1 != 0 && self.sr & 0x400 != 0 && self.inter.interrupt_pending() {
             self.delay_slot = self.branch; // the instruction at pc is in a delay slot iff the last one branched
             self.exception(Exception::Int);
             self.branch = false;

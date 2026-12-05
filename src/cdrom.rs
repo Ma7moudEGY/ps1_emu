@@ -22,6 +22,7 @@ pub struct CdRom {
     reading: bool,
     data: VecDeque<u8>,
     sector_timer: u32,
+    total_cycles: u64,
 }
 
 impl CdRom {
@@ -41,6 +42,7 @@ impl CdRom {
             reading: false,
             data: VecDeque::new(),
             sector_timer: 0,
+            total_cycles: 0,
         }
     }
 
@@ -134,7 +136,10 @@ impl CdRom {
     fn command(&mut self, cmd: u8) {
         let params: Vec<u8> = self.params.drain(..).collect();
         let s = self.stat;
-        println!("cd cmd {:02x} {:02x?}", cmd, params);
+        println!(
+            "cd cmd {:02x} {:02x?} t={} data={} intf={} reading={}",
+            cmd, params, self.total_cycles, self.data.len(), self.int_flags, self.reading
+        );
 
         match cmd {
             0x01 => self.respond(15_000, 3, vec![s]),
@@ -145,12 +150,28 @@ impl CdRom {
                 self.lba = (m * 60 * 75 + sec * 75 + f).saturating_sub(150);
                 self.respond(15_000, 3, vec![s]);
             }
+            // 0x06 => {
+            //     self.reading = true;
+            //     self.stat = 0x22;
+            //     self.respond(15_000, 3, vec![s]);
+            // }
+            // 0x09 => {
+            //     self.reading = false;
+            //     self.stat = 0x02;
+            //     self.respond(15_000, 3, vec![s]);
+            //     self.respond(1_000_000, 2, vec![0x02]);
+            // }
             0x06 => {
+                // ReadN
+                self.data.clear();
+                self.sector_timer = 0;
                 self.reading = true;
                 self.stat = 0x22;
                 self.respond(15_000, 3, vec![s]);
             }
             0x09 => {
+                // Pause
+                self.data.clear();
                 self.reading = false;
                 self.stat = 0x02;
                 self.respond(15_000, 3, vec![s]);
@@ -217,17 +238,35 @@ impl CdRom {
     }
 
     pub fn sync(&mut self, cycles: u32) {
-        if self.reading && self.int_flags == 0 && self.data.is_empty() {
+        self.total_cycles += cycles as u64;
+        // A new sector replaces the buffer even if the host left unread bytes
+        // (e.g. EDC/ECC when reading 12-byte header + 2048-byte data out of a
+        // 2340-byte "whole sector" read). Only the previous INT1 must be acked.
+        if self.reading && self.int_flags == 0 {
             self.sector_timer += cycles;
-            if self.sector_timer >= SECTOR_CYCLES {
+
+            // mode bit 7: double speed (2x) vs single speed (1x)
+            let sector_cycles = if self.mode & 0x80 != 0 {
+                SECTOR_CYCLES
+            } else {
+                SECTOR_CYCLES * 2
+            };
+
+            if self.sector_timer >= sector_cycles {
                 self.sector_timer = 0;
-                if let Some(sec) = self.disc.as_ref().and_then(|d| d.user_data(self.lba)) {
-                    self.data = sec.iter().copied().collect();
-                    self.int_flags = 1; // INT1, delivered when kernel acks
+
+                // mode bit 5: whole sector (0x924 bytes) instead of 2048 data bytes
+                let whole = self.mode & 0x20 != 0;
+
+                if let Some(sec) = self.disc.as_ref().and_then(|d| d.sector(self.lba, whole)) {
+                    self.data = sec.into_iter().collect();
+                    self.int_flags = 1; // INT1
+                    self.result = VecDeque::from([self.stat]); // INT1 returns stat
                     self.lba += 1;
                 }
             }
         }
+
         let Some(front) = self.pending.front_mut() else {
             return;
         };
@@ -318,12 +357,12 @@ impl Disc {
         Some(track.file_offset as usize + rel * self.sector_size + skip)
     }
 
-    pub fn user_data(&self, lba: u32) -> Option<[u8; 2048]> {
-        let off = self.offset_of(lba)?;
-        let bytes = self.data.get(off..off + 2048)?;
+    // pub fn user_data(&self, lba: u32) -> Option<[u8; 2048]> {
+    //     let off = self.offset_of(lba)?;
+    //     let bytes = self.data.get(off..off + 2048)?;
 
-        bytes.try_into().ok()
-    }
+    //     bytes.try_into().ok()
+    // }
 
     pub fn from_cue(path: &Path) -> std::io::Result<Disc> {
         let text = fs::read_to_string(path)?;
@@ -462,6 +501,34 @@ impl Disc {
             .iter()
             .find(|t| t.number == number)
             .map(|t| t.start_lba)
+    }
+
+    pub fn sector(&self, lba: u32, raw_2340: bool) -> Option<Vec<u8>> {
+        let track = self.tracks.iter().rev().find(|t| lba >= t.start_lba)?;
+        if track.mode == TrackMode::Audio {
+            return None;
+        }
+        let rel = (lba - track.start_lba) as usize;
+        let sec = track.file_offset as usize + rel * self.sector_size;
+        if raw_2340 && self.sector_size == 2352 {
+            self.data.get(sec + 12..sec + 2352).map(|b| b.to_vec())
+        } else {
+            let skip = if self.sector_size == 2352 {
+                match self.data.get(sec + 15)? {
+                    1 => 16,
+                    _ => 24,
+                }
+            } else {
+                0
+            };
+            self.data
+                .get(sec + skip..sec + skip + 2048)
+                .map(|b| b.to_vec())
+        }
+    }
+
+    pub fn user_data(&self, lba: u32) -> Option<[u8; 2048]> {
+        self.sector(lba, false)?.try_into().ok()
     }
 }
 

@@ -754,9 +754,10 @@ pub(super) fn op_ref(cpu: &mut Cpu, instruction: Instruction) {
         panic!("invaild_cop0_instruction:{}", instruction.raw);
     }
 
-    let mode = cpu.sr & 0x3f;
-    cpu.sr &= !0x3f;
-    cpu.sr |= mode >> 2;
+    // let mode = cpu.sr & 0x3f;
+    // cpu.sr &= !0x3f;
+    // cpu.sr |= mode >> 2;
+    cpu.sr = (cpu.sr & !0xf) | ((cpu.sr >> 2) & 0xf);
 }
 
 pub(super) fn op_lwc0(cpu: &mut Cpu, _instruction: Instruction) {

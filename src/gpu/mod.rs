@@ -53,6 +53,7 @@ pub struct Gpu {
     scanline: u32,
     pub in_vblank: bool,
     frame: u32,
+    pub draws: u64,
     vram: Box<[u16]>,
     transfer: RefCell<Transfer>,
     pending_draws: Vec<PendingDraw>,
@@ -107,6 +108,7 @@ impl Gpu {
             scanline: 0,
             in_vblank: false,
             frame: 0,
+            draws: 0,
             vram: vec![0u16; 1024 * 512].into_boxed_slice(),
             transfer: RefCell::new(Transfer::new()),
             pending_draws: vec![],
@@ -205,6 +207,10 @@ impl Gpu {
 
     pub fn take_hblanks(&mut self) -> u32 {
         std::mem::take(&mut self.hblanks)
+    }
+
+    pub fn draw_count(&self) -> u64 {
+        self.draws
     }
 
     pub fn in_hblank(&self) -> bool {
@@ -1612,6 +1618,7 @@ impl Gpu {
     }
 
     fn flush(&mut self) {
+        self.draws += self.pending_draws.len() as u64;
         for i in 0..self.pending_draws.len() {
             let draw = self.pending_draws[i];
             match draw {
