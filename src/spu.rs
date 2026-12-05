@@ -151,6 +151,12 @@ pub struct Spu {
     main_sweep_r: u32,
     trace: bool,
     dma_bytes: u64,
+    /// Byte offset of the reverb write cursor inside the reverb work area.
+    rev_pos: u32,
+    /// Reverb computes the left and right channels on alternate ticks.
+    rev_right: bool,
+    rev_out_l: i32,
+    rev_out_r: i32,
 }
 
 impl Spu {
@@ -169,6 +175,10 @@ impl Spu {
             main_sweep_r: 0,
             trace: std::env::var_os("SPU_TRACE").is_some(),
             dma_bytes: 0,
+            rev_pos: 0,
+            rev_right: false,
+            rev_out_l: 0,
+            rev_out_r: 0,
         }
     }
 
@@ -221,6 +231,11 @@ impl Spu {
             if self.trace {
                 println!("spu transfer_addr {:05x}", self.addr);
             }
+        }
+
+        // Writing the reverb work-area base resets the reverb cursor.
+        if start <= 0x1a2 && 0x1a2 < end {
+            self.rev_pos = 0;
         }
 
         if start <= SPUCNT && SPUCNT < end && self.trace {
@@ -463,7 +478,7 @@ impl Spu {
                 incr /= 2;
             }
         } else if exponential && decreasing {
-            step = step * level / 0x8000;
+            step = (step * level) >> 15;
         }
 
         // A rate with all bits set never ticks.
@@ -496,7 +511,7 @@ impl Spu {
                 voice.phase = Phase::Decay;
                 voice.env_counter = 0;
             }
-            Phase::Decay if voice.env_level < sustain_level => {
+            Phase::Decay if voice.env_level <= sustain_level => {
                 voice.env_level = sustain_level;
                 voice.phase = Phase::Sustain;
                 voice.env_counter = 0;
@@ -517,6 +532,103 @@ impl Spu {
         sweep(raw_r, &mut voice.vol_r, &mut voice.sweep_counter_r);
     }
 
+    fn rv(&self, off: usize) -> i32 {
+        self.reg16(off) as i16 as i32
+    }
+
+    /// Byte address inside the reverb work area for a `reg * 8` offset plus
+    /// `extra` bytes, relative to the moving cursor and wrapped to the area.
+    fn rev_addr(&self, reg: usize, extra: i32) -> usize {
+        let base = self.reg16(0x1a2) as i32 * 8;
+        let size = (SPU_RAM_SIZE as i32 - base).max(2);
+        let off = self.reg16(reg) as i32 * 8 + extra + self.rev_pos as i32;
+        (base + off.rem_euclid(size)) as usize & !1
+    }
+
+    fn r16(&self, a: usize) -> i32 {
+        i16::from_le_bytes([self.ram[a], self.ram[a + 1]]) as i32
+    }
+
+    fn w16(&mut self, a: usize, v: i32) {
+        let b = (v.clamp(-32768, 32767) as i16).to_le_bytes();
+        self.ram[a] = b[0];
+        self.ram[a + 1] = b[1];
+    }
+
+    /// One reverb tick (44.1 kHz): computes the left channel on even ticks and
+    /// the right channel on odd ticks, as the hardware does.
+    fn run_reverb(&mut self, in_l: i32, in_r: i32) {
+        let enabled = self.reg16(SPUCNT) & 0x80 != 0;
+        let right = self.rev_right;
+
+        let (vin, vout, same, dsame, diff_d, diff, comb, apf1, apf2) = if !right {
+            (in_l, 0x184usize, 0x1d4usize, 0x1e0usize, 0x1f2usize, 0x1e4usize,
+             [0x1d8usize, 0x1dc, 0x1e8, 0x1ec], 0x1f4usize, 0x1f8usize)
+        } else {
+            (in_r, 0x186, 0x1d6, 0x1e2, 0x1f0, 0x1e6,
+             [0x1da, 0x1de, 0x1ea, 0x1ee], 0x1f6, 0x1fa)
+        };
+
+        let vwall = self.rv(0x1ce);
+        let viir = self.rv(0x1c4);
+        let vapf1 = self.rv(0x1d0);
+        let vapf2 = self.rv(0x1d2);
+        let lin = (self.rv(if right { 0x1fe } else { 0x1fc }) * vin) >> 15;
+
+        // Same-side reflection.
+        let a = self.rev_addr(same, 0);
+        let a1 = self.rev_addr(same, -2);
+        let t = (lin + ((self.r16(self.rev_addr(dsame, 0)) * vwall) >> 15) - self.r16(a1))
+            .clamp(-32768, 32767);
+        let v = ((t * viir) >> 15) + self.r16(a1);
+        if enabled {
+            self.w16(a, v);
+        }
+
+        // Different-side reflection.
+        let a = self.rev_addr(diff, 0);
+        let a1 = self.rev_addr(diff, -2);
+        let t = (lin + ((self.r16(self.rev_addr(diff_d, 0)) * vwall) >> 15) - self.r16(a1))
+            .clamp(-32768, 32767);
+        let v = ((t * viir) >> 15) + self.r16(a1);
+        if enabled {
+            self.w16(a, v);
+        }
+
+        // Early echo: four comb taps.
+        let mut out = 0i32;
+        for (i, c) in comb.iter().enumerate() {
+            out += (self.rv(0x1c6 + i * 2) * self.r16(self.rev_addr(*c, 0))) >> 15;
+        }
+
+        let mut out = out.clamp(-32768, 32767);
+
+        // Two all-pass filters.
+        for (m, d, vol) in [(apf1, 0x1c0usize, vapf1), (apf2, 0x1c2usize, vapf2)] {
+            let dly = self.reg16(d) as i32 * 8;
+            let rd = self.rev_addr(m, -dly);
+            let x = (out - ((vol * self.r16(rd)) >> 15)).clamp(-32768, 32767);
+            if enabled {
+                let wa = self.rev_addr(m, 0);
+                self.w16(wa, x);
+            }
+            out = (((x * vol) >> 15) + self.r16(rd)).clamp(-32768, 32767);
+        }
+
+        let res = (out.clamp(-32768, 32767) * self.rv(vout)) >> 15;
+
+        if right {
+            self.rev_out_r = res;
+            // The cursor advances once per left+right pair.
+            let base = self.reg16(0x1a2) as u32 * 8;
+            let size = (SPU_RAM_SIZE as u32 - base).max(2);
+            self.rev_pos = (self.rev_pos + 2) % size;
+        } else {
+            self.rev_out_l = res;
+        }
+        self.rev_right = !right;
+    }
+
     fn render_sample(&mut self) {
         let spucnt = self.reg16(SPUCNT);
         if spucnt & 0x8000 == 0 || spucnt & 0x4000 == 0 {
@@ -527,6 +639,9 @@ impl Spu {
 
         let mut mix_l = 0i32;
         let mut mix_r = 0i32;
+        let mut rev_in_l = 0i32;
+        let mut rev_in_r = 0i32;
+        let eon = self.reg16(0x198) as u32 | ((self.reg16(0x19a) as u32) << 16);
 
         for index in 0..NUM_VOICES {
             if self.voices[index].phase == Phase::Off {
@@ -535,17 +650,26 @@ impl Spu {
 
             let sample = self.interpolate(index);
             let scaled = (sample * self.voices[index].env_level) >> 15;
-            mix_l += (scaled * self.voices[index].vol_l) >> 15;
-            mix_r += (scaled * self.voices[index].vol_r) >> 15;
+            let vl = (scaled * self.voices[index].vol_l) >> 15;
+            let vr = (scaled * self.voices[index].vol_r) >> 15;
+            mix_l += vl;
+            mix_r += vr;
+            if eon & (1 << index) != 0 {
+                rev_in_l += vl;
+                rev_in_r += vr;
+            }
 
             self.tick_envelope(index);
             self.update_volume(index);
             self.advance(index);
         }
 
+        // Reverb runs every tick (even with all voices off) so its tail rings out.
+        self.run_reverb(rev_in_l.clamp(-32768, 32767), rev_in_r.clamp(-32768, 32767));
+
         // The mixer saturates before the main volume is applied.
-        let mix_l = mix_l.clamp(-32768, 32767);
-        let mix_r = mix_r.clamp(-32768, 32767);
+        let mix_l = (mix_l + self.rev_out_l).clamp(-32768, 32767);
+        let mix_r = (mix_r + self.rev_out_r).clamp(-32768, 32767);
 
         let raw_l = self.reg16(0x180);
         let raw_r = self.reg16(0x182);
@@ -638,7 +762,7 @@ fn sweep(raw: u16, current: &mut i32, counter: &mut u32) {
             incr /= 2;
         }
     } else if exponential && decreasing {
-        step = step * *current / 0x8000;
+        step = (step * *current) >> 15;
     }
 
     if ((step_value as u32) | (shift << 2)) != 0x7f {
