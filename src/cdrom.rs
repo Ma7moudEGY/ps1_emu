@@ -24,6 +24,8 @@ pub struct CdRom {
     reading: bool,
     data: VecDeque<u8>,
     sector_timer: u32,
+    /// LBA of the newest sector read from the disc (GetlocL).
+    last_sector_lba: Option<u32>,
     total_cycles: u64,
 }
 
@@ -46,6 +48,7 @@ impl CdRom {
             reading: false,
             data: VecDeque::new(),
             sector_timer: 0,
+            last_sector_lba: None,
             total_cycles: 0,
         }
     }
@@ -142,7 +145,12 @@ impl CdRom {
         let s = self.stat;
         println!(
             "cd cmd {:02x} {:02x?} t={} data={} intf={} reading={}",
-            cmd, params, self.total_cycles, self.data.len(), self.int_flags, self.reading
+            cmd,
+            params,
+            self.total_cycles,
+            self.data.len(),
+            self.int_flags,
+            self.reading
         );
 
         match cmd {
@@ -153,6 +161,27 @@ impl CdRom {
                 let f = bcd(params.get(2).copied().unwrap_or(0)) as u32;
                 self.lba = (m * 60 * 75 + sec * 75 + f).saturating_sub(150);
                 self.respond(15_000, 3, vec![s]);
+            }
+            0x03 | 0x04 | 0x05 => {
+                // Play / Forward / Backward
+                self.last_sector_lba = None;
+                self.reading = false;
+                self.stat = 0x82;
+                self.respond(15_000, 3, vec![s]);
+            }
+            0x07 => {
+                // Standby / MotorOn
+                self.stat = 0x02;
+                self.respond(15_000, 3, vec![s]);
+                self.respond(1_000_000, 2, vec![0x02]);
+            }
+            0x08 => {
+                // Stop
+                self.last_sector_lba = None;
+                self.reading = false;
+                self.stat = 0x02;
+                self.respond(15_000, 3, vec![s]);
+                self.respond(1_000_000, 2, vec![0x02]);
             }
             // 0x06 => {
             //     self.reading = true;
@@ -169,6 +198,7 @@ impl CdRom {
                 // ReadN / ReadS
                 self.data.clear();
                 self.sector_timer = 0;
+                self.last_sector_lba = None;
                 self.reading = true;
                 self.stat = 0x22;
                 self.respond(15_000, 3, vec![s]);
@@ -186,6 +216,7 @@ impl CdRom {
                 self.respond(15_000, 3, vec![s]);
                 self.respond(900_000, 2, vec![0x02]);
             }
+            0x0B => self.respond(15_000, 3, vec![s]),
             0x0C => self.respond(15_000, 3, vec![s]),
             0x0D => {
                 // Setfilter file, channel
@@ -196,6 +227,62 @@ impl CdRom {
             0x0E => {
                 self.mode = params.first().copied().unwrap_or(0);
                 self.respond(15_000, 3, vec![s]);
+            }
+            0x0F => {
+                // Getparam: stat, mode, 0, file, channel
+                self.respond(
+                    15_000,
+                    3,
+                    vec![s, self.mode, 0x00, self.filter_file, self.filter_channel],
+                );
+            }
+            0x10 => {
+                // GetlocL: header + subheader of the newest buffered sector
+                let header = self
+                    .last_sector_lba
+                    .and_then(|lba| self.disc.as_ref().and_then(|d| d.sector_header(lba)));
+                match header {
+                    Some(header) => {
+                        let sub = self
+                            .last_sector_lba
+                            .and_then(|lba| self.disc.as_ref().and_then(|d| d.subheader(lba)))
+                            .unwrap_or([0; 4]);
+                        self.respond(
+                            15_000,
+                            3,
+                            vec![
+                                header[0], header[1], header[2], header[3], sub[0], sub[1], sub[2],
+                                sub[3],
+                            ],
+                        );
+                    }
+                    None => self.respond(15_000, 5, vec![0x01, 0x80]),
+                }
+            }
+            0x11 => {
+                // GetlocP: track, index, relative MSF, absolute MSF (all BCD)
+                match self.disc.as_ref().and_then(|d| d.track_at(self.lba)) {
+                    Some((track, track_start)) => {
+                        let rel = self.lba.saturating_sub(track_start);
+                        let (rm, rs, rf) = msf(rel);
+                        let (am, asec, af) = msf(self.lba + 150);
+                        self.respond(
+                            15_000,
+                            3,
+                            vec![
+                                to_bcd(track),
+                                0x01,
+                                to_bcd(rm),
+                                to_bcd(rs),
+                                to_bcd(rf),
+                                to_bcd(am),
+                                to_bcd(asec),
+                                to_bcd(af),
+                            ],
+                        );
+                    }
+                    None => self.respond(15_000, 5, vec![0x01, 0x80]),
+                }
             }
             0x13 => {
                 let last = self.disc.as_ref().map_or(1, |d| d.last_track());
@@ -215,6 +302,7 @@ impl CdRom {
                 self.respond(15_000, 3, vec![s, to_bcd(m), to_bcd(sec), to_bcd(f)]);
             }
             0x15 => {
+                self.last_sector_lba = None;
                 self.respond(15_000, 3, vec![s]);
                 self.respond(50_000, 2, vec![s]);
             }
@@ -238,28 +326,9 @@ impl CdRom {
                 self.respond(15_000, 3, vec![s]);
                 self.respond(33_868_800, 2, vec![s]);
             }
-            0x03 | 0x04 | 0x05 => {
-                // Play / Forward / Backward
-                self.reading = false;
-                self.stat = 0x82;
-                self.respond(15_000, 3, vec![s]);
-            }
-            0x07 => {
-                // Standby / MotorOn
-                self.stat = 0x02;
-                self.respond(15_000, 3, vec![s]);
-                self.respond(1_000_000, 2, vec![0x02]);
-            }
-            0x08 => {
-                // Stop
-                self.reading = false;
-                self.stat = 0x02;
-                self.respond(15_000, 3, vec![s]);
-                self.respond(1_000_000, 2, vec![0x02]);
-            }
-            0x0B => self.respond(15_000, 3, vec![s]),
             0x1C => {
                 // Reset
+                self.last_sector_lba = None;
                 self.reading = false;
                 self.stat = 0x02;
                 self.respond(15_000, 3, vec![s]);
@@ -303,10 +372,11 @@ impl CdRom {
 
                 if filtered {
                     // ADPCM sector for a different file/channel: consume it, no INT1.
+                    self.last_sector_lba = Some(self.lba);
                     self.lba += 1;
-                } else if let Some(sec) =
-                    self.disc.as_ref().and_then(|d| d.sector(self.lba, whole))
+                } else if let Some(sec) = self.disc.as_ref().and_then(|d| d.sector(self.lba, whole))
                 {
+                    self.last_sector_lba = Some(self.lba);
                     self.data = sec.into_iter().collect();
                     self.int_flags = 1; // INT1
                     self.result = VecDeque::from([self.stat]); // INT1 returns stat
@@ -551,6 +621,31 @@ impl Disc {
             .map(|t| t.start_lba)
     }
 
+    /// Track number and its first LBA for the track containing `lba`.
+    pub fn track_at(&self, lba: u32) -> Option<(u8, u32)> {
+        self.tracks
+            .iter()
+            .rev()
+            .find(|t| lba >= t.start_lba)
+            .map(|t| (t.number, t.start_lba))
+    }
+
+    /// Raw Mode2 header: minute, second, frame, sector mode (BCD).
+    pub fn sector_header(&self, lba: u32) -> Option<[u8; 4]> {
+        let track = self.tracks.iter().rev().find(|t| lba >= t.start_lba)?;
+        if track.mode == TrackMode::Audio {
+            return None;
+        }
+        if self.sector_size == 2352 {
+            let rel = (lba - track.start_lba) as usize;
+            let sec = track.file_offset as usize + rel * self.sector_size;
+            self.data.get(sec + 12..sec + 16)?.try_into().ok()
+        } else {
+            let (m, s, f) = msf(lba + 150);
+            Some([to_bcd(m), to_bcd(s), to_bcd(f), 2])
+        }
+    }
+
     pub fn subheader(&self, lba: u32) -> Option<[u8; 4]> {
         let track = self.tracks.iter().rev().find(|t| lba >= t.start_lba)?;
         if track.mode == TrackMode::Audio || self.sector_size != 2352 {
@@ -558,6 +653,10 @@ impl Disc {
         }
         let rel = (lba - track.start_lba) as usize;
         let sec = track.file_offset as usize + rel * self.sector_size;
+        // Mode1 sectors have no subheader.
+        if self.data.get(sec + 15)? != &2 {
+            return None;
+        }
         self.data.get(sec + 16..sec + 20)?.try_into().ok()
     }
 
