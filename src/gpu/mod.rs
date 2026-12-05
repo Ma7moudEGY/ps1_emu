@@ -128,14 +128,53 @@ impl Gpu {
             return;
         }
 
-        renderer.display_vram(
-            &self.vram,
-            self.display_vram_x_start,
-            self.display_vram_y_start,
-            width,
-            height,
-        );
+        // renderer.display_vram(
+        //     &self.vram,
+        //     self.display_vram_x_start,
+        //     self.display_vram_y_start,
+        //     width,
+        //     height,
+        // );
+        match self.display_depth {
+            DisplayDepth::D15Bits => renderer.display_vram(
+                &self.vram,
+                self.display_vram_x_start,
+                self.display_vram_y_start,
+                width,
+                height,
+            ),
+            DisplayDepth::D24Bits => {
+                let frame = self.frame_24bit_as_15(width, height);
+                renderer.display_vram(&frame, 0, 0, width, height);
+            }
+        }
         self.pending_draws.clear();
+    }
+
+    fn frame_24bit_as_15(&self, width: u32, height: u32) -> Vec<u16> {
+        let mut out = vec![0u16; 1024 * 512];
+        let x0 = self.display_vram_x_start as usize;
+        let y0 = self.display_vram_y_start as usize;
+
+        for y in 0..height as usize {
+            let row = ((y0 + y) & 0x1ff) * 1024;
+
+            for x in 0..width as usize {
+                // byte i of this scanline, counted from the display start
+                let byte = |i: usize| -> u32 {
+                    let half = self.vram[row + ((x0 + (i >> 1)) & 0x3ff)] as u32;
+                    (half >> (8 * (i & 1))) & 0xff
+                };
+
+                let r = byte(x * 3);
+                let g = byte(x * 3 + 1);
+                let b = byte(x * 3 + 2);
+
+                out[y * 1024 + x] = ((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)) as u16;
+            }
+        }
+
+        out
     }
 
     fn display_width(&self) -> u32 {
@@ -1221,7 +1260,7 @@ impl Gpu {
             0 => 0x400,
             n => n,
         };
-        
+
         let h = match ((size >> 16) & 0x1ff) as usize {
             0 => 0x200,
             n => n,

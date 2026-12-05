@@ -12,6 +12,12 @@ impl Ram {
         }
     }
 
+    pub fn with_size(size: usize) -> Self {
+        Ram {
+            data: vec![0; size],
+        }
+    }
+
     pub fn load<T: Addressable>(&self, offset: u32) -> T {
         let offset = offset as usize;
 

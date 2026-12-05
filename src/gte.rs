@@ -85,16 +85,103 @@ impl Gte {
         let lm = cmd & (1 << 10) != 0;
 
         match op {
-            0x01 => self.rtps(sf, lm),
+            0x00 | 0x01 => self.rtps(sf, lm),
             0x06 => self.nclip(),
+            0x0c => self.op(sf, lm),
+            0x10 => self.dpcs(sf, lm),
+            0x11 => self.intpl(sf, lm),
             0x12 => self.mvmva(cmd, sf, lm),
             0x13 => self.ncds(sf, lm),
+            0x14 => self.cdp(sf, lm),
             0x16 => self.ncdt(sf, lm),
+            0x1a | 0x29 => self.dcpl(sf, lm),
+            0x1b => self.nccs(sf, lm),
+            0x1c => self.cc(sf, lm),
+            0x1e => self.ncs(sf, lm),
+            0x20 => self.nct(sf, lm),
+            0x28 => self.sqr(sf, lm),
+            0x2a => self.dpct(sf, lm),
             0x2d => self.avsz3(),
             0x2e => self.avsz4(),
             0x30 => self.rtpt(sf, lm),
+            0x3d => self.gpf(sf, lm),
+            0x3e => self.gpl(sf, lm),
+            0x3f => self.ncct(sf, lm),
             _ => todo!("unhandled_gte_command_{:02x}", op),
         }
+    }
+
+    fn vertex(&self, v: usize) -> (i64, i64, i64) {
+        let vxy = self.data[v * 2];
+        (
+            Self::se16_i(vxy) as i64,
+            Self::se16_hi_i(vxy) as i64,
+            Self::se16_i(self.data[v * 2 + 1]) as i64,
+        )
+    }
+
+    fn rgbc(&self) -> (i64, i64, i64) {
+        let rgba = self.data[6];
+        (
+            (rgba & 0xff) as i64,
+            ((rgba >> 8) & 0xff) as i64,
+            ((rgba >> 16) & 0xff) as i64,
+        )
+    }
+
+    fn bk(&self) -> (i64, i64, i64) {
+        (
+            self.ctrl_s32(13) as i64,
+            self.ctrl_s32(14) as i64,
+            self.ctrl_s32(15) as i64,
+        )
+    }
+
+    fn mul_mat_vec(
+        &mut self,
+        m: [i64; 9],
+        t: (i64, i64, i64),
+        vx: i64,
+        vy: i64,
+        vz: i64,
+        shr: u32,
+        lm: bool,
+    ) {
+        let mac1 = t.0 * 0x1000 + m[0] * vx + m[1] * vy + m[2] * vz;
+        let mac2 = t.1 * 0x1000 + m[3] * vx + m[4] * vy + m[5] * vz;
+        let mac3 = t.2 * 0x1000 + m[6] * vx + m[7] * vy + m[8] * vz;
+        self.set_mac_ir(mac1, mac2, mac3, shr, lm);
+    }
+
+    fn interpolate_color(&mut self, in1: i64, in2: i64, in3: i64, shr: u32, lm: bool) {
+        let fc = (
+            self.ctrl_s32(21) as i64,
+            self.ctrl_s32(22) as i64,
+            self.ctrl_s32(23) as i64,
+        );
+        self.set_mac_ir(
+            (fc.0 << 12) - in1,
+            (fc.1 << 12) - in2,
+            (fc.2 << 12) - in3,
+            shr,
+            false,
+        );
+
+        let (i1, i2, i3) = (self.ir(1), self.ir(2), self.ir(3));
+        let ir0 = self.ir(0);
+        self.set_mac_ir(i1 * ir0 + in1, i2 * ir0 + in2, i3 * ir0 + in3, shr, lm);
+    }
+
+    fn push_rgb_from_mac(&mut self, code: u32) {
+        let clamp = |v: i64| v.clamp(0, 0xff) as u32;
+        let rgb = clamp((self.data[25] as i32 as i64) >> 4)
+            | clamp((self.data[26] as i32 as i64) >> 4) << 8
+            | clamp((self.data[27] as i32 as i64) >> 4) << 16
+            | (code & 0xff00_0000);
+
+        self.data[20] = self.data[21];
+        self.data[21] = self.data[22];
+        self.data[22] = rgb;
     }
 
     fn ncds_vertex(&mut self, v: usize, sf: bool, lm: bool) {
@@ -174,6 +261,218 @@ impl Gte {
         self.ncds_vertex(0, sf, lm);
         self.ncds_vertex(1, sf, lm);
         self.ncds_vertex(2, sf, lm);
+    }
+
+    fn ncs_vertex(&mut self, v: usize, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        let (vx, vy, vz) = self.vertex(v);
+
+        let m = self.matrix(1);
+        self.mul_mat_vec(m, (0, 0, 0), vx, vy, vz, shr, lm);
+
+        let (i1, i2, i3) = (self.ir(1), self.ir(2), self.ir(3));
+        let m = self.matrix(2);
+        let bk = self.bk();
+        self.mul_mat_vec(m, bk, i1, i2, i3, shr, lm);
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn ncs(&mut self, sf: bool, lm: bool) {
+        self.ncs_vertex(0, sf, lm);
+    }
+
+    fn nct(&mut self, sf: bool, lm: bool) {
+        self.ncs_vertex(0, sf, lm);
+        self.ncs_vertex(1, sf, lm);
+        self.ncs_vertex(2, sf, lm);
+    }
+
+    fn nccs_vertex(&mut self, v: usize, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        let (vx, vy, vz) = self.vertex(v);
+
+        let m = self.matrix(1);
+        self.mul_mat_vec(m, (0, 0, 0), vx, vy, vz, shr, lm);
+
+        let (i1, i2, i3) = (self.ir(1), self.ir(2), self.ir(3));
+        let m = self.matrix(2);
+        let bk = self.bk();
+        self.mul_mat_vec(m, bk, i1, i2, i3, shr, lm);
+
+        let (r, g, b) = self.rgbc();
+        let in1 = (r * self.ir(1)) << 4;
+        let in2 = (g * self.ir(2)) << 4;
+        let in3 = (b * self.ir(3)) << 4;
+        self.set_mac_ir(in1, in2, in3, shr, lm);
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn nccs(&mut self, sf: bool, lm: bool) {
+        self.nccs_vertex(0, sf, lm);
+    }
+
+    fn ncct(&mut self, sf: bool, lm: bool) {
+        self.nccs_vertex(0, sf, lm);
+        self.nccs_vertex(1, sf, lm);
+        self.nccs_vertex(2, sf, lm);
+    }
+
+    fn cc(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+
+        let (i1, i2, i3) = (self.ir(1), self.ir(2), self.ir(3));
+        let m = self.matrix(2);
+        let bk = self.bk();
+        self.mul_mat_vec(m, bk, i1, i2, i3, shr, lm);
+
+        let (r, g, b) = self.rgbc();
+        let in1 = (r * self.ir(1)) << 4;
+        let in2 = (g * self.ir(2)) << 4;
+        let in3 = (b * self.ir(3)) << 4;
+        self.set_mac_ir(in1, in2, in3, shr, lm);
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn cdp(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+
+        let (i1, i2, i3) = (self.ir(1), self.ir(2), self.ir(3));
+        let m = self.matrix(2);
+        let bk = self.bk();
+        self.mul_mat_vec(m, bk, i1, i2, i3, shr, lm);
+
+        let (r, g, b) = self.rgbc();
+        let in1 = (r * self.ir(1)) << 4;
+        let in2 = (g * self.ir(2)) << 4;
+        let in3 = (b * self.ir(3)) << 4;
+        self.interpolate_color(in1, in2, in3, shr, lm);
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn dcpl(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+
+        let (r, g, b) = self.rgbc();
+        let in1 = (r * self.ir(1)) << 4;
+        let in2 = (g * self.ir(2)) << 4;
+        let in3 = (b * self.ir(3)) << 4;
+        self.interpolate_color(in1, in2, in3, shr, lm);
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn dpcs_color(&mut self, color: (i64, i64, i64), shr: u32, lm: bool) {
+        self.interpolate_color(color.0 << 16, color.1 << 16, color.2 << 16, shr, lm);
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn dpcs(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        let color = self.rgbc();
+        self.dpcs_color(color, shr, lm);
+    }
+
+    fn dpct(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        for _ in 0..3 {
+            let rgb0 = self.data[20];
+            let color = (
+                (rgb0 & 0xff) as i64,
+                ((rgb0 >> 8) & 0xff) as i64,
+                ((rgb0 >> 16) & 0xff) as i64,
+            );
+            self.dpcs_color(color, shr, lm);
+        }
+    }
+
+    fn intpl(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        self.interpolate_color(
+            self.ir(1) << 12,
+            self.ir(2) << 12,
+            self.ir(3) << 12,
+            shr,
+            lm,
+        );
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn gpf(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        let ir0 = self.ir(0);
+        self.set_mac_ir(
+            self.ir(1) * ir0,
+            self.ir(2) * ir0,
+            self.ir(3) * ir0,
+            shr,
+            lm,
+        );
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn gpl(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        let ir0 = self.ir(0);
+        let m1 = self.data[25] as i32 as i64;
+        let m2 = self.data[26] as i32 as i64;
+        let m3 = self.data[27] as i32 as i64;
+        self.set_mac_ir(
+            self.ir(1) * ir0 + (m1 << shr),
+            self.ir(2) * ir0 + (m2 << shr),
+            self.ir(3) * ir0 + (m3 << shr),
+            shr,
+            lm,
+        );
+
+        let code = self.data[6];
+        self.push_rgb_from_mac(code);
+    }
+
+    fn op(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        let d1 = self.ctrl_s16(0) as i64;
+        let d2 = self.ctrl_s16(2) as i64;
+        let d3 = self.ctrl_s16(4) as i64;
+
+        let (i1, i2, i3) = (self.ir(1), self.ir(2), self.ir(3));
+        self.set_mac_ir(
+            i3 * d2 - i2 * d3,
+            i1 * d3 - i3 * d1,
+            i2 * d1 - i1 * d2,
+            shr,
+            lm,
+        );
+    }
+
+    fn sqr(&mut self, sf: bool, lm: bool) {
+        let shr = if sf { 12 } else { 0 };
+        let (i1, i2, i3) = (self.ir(1), self.ir(2), self.ir(3));
+
+        let mac1 = (i1 * i1) >> shr;
+        let mac2 = (i2 * i2) >> shr;
+        let mac3 = (i3 * i3) >> shr;
+
+        self.data[25] = mac1 as u32;
+        self.data[26] = mac2 as u32;
+        self.data[27] = mac3 as u32;
+        self.data[9] = self.saturate_ir(1, mac1, lm) as i16 as u16 as u32;
+        self.data[10] = self.saturate_ir(2, mac2, lm) as i16 as u16 as u32;
+        self.data[11] = self.saturate_ir(3, mac3, lm) as i16 as u16 as u32;
     }
 
     fn rtpt(&mut self, sf: bool, lm: bool) {

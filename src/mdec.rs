@@ -172,6 +172,19 @@ impl Mdec {
 
                     self.remaining_halfwords = remaining;
                     self.state = state;
+
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    static CMDS: AtomicUsize = AtomicUsize::new(0);
+                    let n = CMDS.fetch_add(1, Ordering::Relaxed);
+                    if n < 24 {
+                        println!(
+                            "mdec cmd {:08x} op={} depth={} words={}",
+                            command_word,
+                            command,
+                            self.depth,
+                            command_word & 0xffff
+                        );
+                    }
                 }
 
                 State::Decoding => {
@@ -266,6 +279,14 @@ impl Mdec {
         self.reset_decoder();
         self.state = State::Writing;
         self.yuv_to_rgb();
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static BLOCKS: AtomicUsize = AtomicUsize::new(0);
+        let n = BLOCKS.fetch_add(1, Ordering::Relaxed);
+        if n < 4 {
+            println!("mdec colored block {}", n);
+        }
+
         true
     }
 
@@ -309,8 +330,7 @@ impl Mdec {
 
             if self.cur_coeff < 64 {
                 let ac = sign10(n);
-                let mut val =
-                    (ac * qt[self.cur_coeff] as i32 * self.q_scale as i32 + 4) / 8;
+                let mut val = (ac * qt[self.cur_coeff] as i32 * self.q_scale as i32 + 4) / 8;
                 if self.q_scale == 0 {
                     val = ac * 2;
                 }
@@ -389,11 +409,10 @@ impl Mdec {
                     let yv = y_blocks[quadrant][x + y * 8];
 
                     let r = sext9(yv + ((359 * crv + 0x80) >> 8)).clamp(-128, 127) + addval;
-                    let g = sext9(
-                        yv + (((-88 * cbv) & !0x1F) + ((-183 * crv) & !0x07) + 0x80) >> 8,
-                    )
-                    .clamp(-128, 127)
-                        + addval;
+                    let g =
+                        sext9(yv + ((((-88 * cbv) & !0x1F) + ((-183 * crv) & !0x07) + 0x80) >> 8))
+                            .clamp(-128, 127)
+                            + addval;
                     let b = sext9(yv + ((454 * cbv + 0x80) >> 8)).clamp(-128, 127) + addval;
 
                     self.rgb[(x + xx) + (y + yy) * 16] =

@@ -13,6 +13,7 @@ use crate::{
 pub struct Interconnect {
     bios: Bios,
     ram: Ram,
+    scratchpad: Ram,
     dma: Dma,
     gpu: Gpu,
     interrupt_control: InterruptControl,
@@ -42,6 +43,7 @@ impl Interconnect {
         Interconnect {
             bios: bios,
             ram: ram,
+            scratchpad: Ram::with_size(1024),
             dma: dma,
             gpu: gpu,
             interrupt_control: interrupt_control,
@@ -69,6 +71,9 @@ impl Interconnect {
 
         if let Some(offset) = map::BIOS.contains(abs_addr) {
             return self.bios.load(offset);
+        }
+        if let Some(offset) = map::SCRATCHPAD.contains(abs_addr) {
+            return self.scratchpad.load(offset);
         }
         if let Some(offset) = map::IRQ_CONTROL.contains(abs_addr) {
             return self.interrupt_control.load(offset);
@@ -120,6 +125,11 @@ impl Interconnect {
 
         if let Some(offset) = map::RAM.contains(abs_addr) {
             self.ram.store(offset, val);
+            return;
+        }
+
+        if let Some(offset) = map::SCRATCHPAD.contains(abs_addr) {
+            self.scratchpad.store(offset, val);
             return;
         }
 
@@ -420,6 +430,10 @@ impl Interconnect {
         }
         self.prev_vblank = self.gpu.in_vblank;
 
+        if self.joypad.sync(cycles) {
+            self.interrupt_control.raise(7);
+        }
+
         let info = SyncInfo {
             cycles,
             hblanks: self.gpu.take_hblanks(),
@@ -485,6 +499,8 @@ mod map {
     pub const RAM: Range = Range(0x00000000, 2 * 1024 * 1024);
 
     pub const BIOS: Range = Range(0x1fc00000, 512 * 1024);
+
+    pub const SCRATCHPAD: Range = Range(0x1f800000, 1024);
 
     pub const SYS_CONTROL: Range = Range(0x1f801000, 36);
 
