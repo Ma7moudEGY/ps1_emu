@@ -1,4 +1,4 @@
-use std::{cmp::min, error::Error, num::NonZeroU32, ops::Mul};
+use std::{error::Error, num::NonZeroU32};
 
 use glow::HasContext;
 use glutin::{
@@ -12,7 +12,14 @@ use glutin::{
 };
 use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::HasWindowHandle;
-use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop, window::Window};
+use winit::{
+    dpi::PhysicalSize,
+    event_loop::ActiveEventLoop,
+    window::{Fullscreen, Window},
+};
+
+use super::config::{AspectMode, Settings};
+use super::ui::{self, Ui};
 
 pub struct Renderer {
     pub window: Window,
@@ -30,13 +37,23 @@ pub struct Renderer {
     vram_location: Option<glow::UniformLocation>,
     src_offset_location: Option<glow::UniformLocation>,
     src_size_location: Option<glow::UniformLocation>,
+    ui: Ui,
+    aspect: AspectMode,
+    menu_height: u32,
 }
 
 impl Renderer {
-    pub fn new(event_loop: &ActiveEventLoop) -> Result<Renderer, Box<dyn Error>> {
+    pub fn new(
+        event_loop: &ActiveEventLoop,
+        settings: &Settings,
+    ) -> Result<Renderer, Box<dyn Error>> {
         let window_attr = Window::default_attributes()
             .with_title("PSX")
-            .with_inner_size(PhysicalSize::new(1024, 768));
+            .with_inner_size(PhysicalSize::new(
+                settings.window_width.max(64),
+                settings.window_height.max(64),
+            ))
+            .with_theme(Some(winit::window::Theme::Dark));
 
         let (window, gl_config) = DisplayBuilder::new()
             .with_window_attributes(Some(window_attr))
@@ -45,6 +62,10 @@ impl Renderer {
             })?;
 
         let window = window.expect("no_window_created");
+
+        if settings.fullscreen {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
 
         let raw_window_handle = window.window_handle()?.as_raw();
 
@@ -66,6 +87,8 @@ impl Renderer {
         let gl = unsafe {
             glow::Context::from_loader_function_cstr(|s| gl_display.get_proc_address(s).cast())
         };
+
+        let ui = Ui::new(&gl);
 
         surface
             .set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()))
@@ -185,6 +208,8 @@ impl Renderer {
             gl.viewport(0, 0, size.width as i32, size.height as i32);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
+            // Odd widths are common in hi-res modes, so allow 2-byte rows.
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 2);
         }
 
         Ok(Renderer {
@@ -203,6 +228,9 @@ impl Renderer {
             vram_location,
             src_offset_location,
             src_size_location,
+            ui,
+            aspect: settings.aspect,
+            menu_height: 0,
         })
     }
 
@@ -253,39 +281,66 @@ impl Renderer {
         self.window.request_redraw();
     }
 
-    pub fn display_vram(&mut self, vram: &[u16], src_x: u16, src_y: u16, w: u32, h: u32) {
+    pub fn set_aspect(&mut self, aspect: AspectMode) {
+        self.aspect = aspect;
+    }
+
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        if fullscreen {
+            self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else {
+            self.window.set_fullscreen(None);
+        }
+    }
+
+    /// Uploads only the visible display rectangle and draws it with the
+    /// configured aspect mode. `row_length` is the source stride in pixels.
+    pub fn display_vram(
+        &mut self,
+        vram: &[u16],
+        src_x: u16,
+        src_y: u16,
+        w: u32,
+        h: u32,
+        row_length: u32,
+    ) {
         let size = self.window.inner_size();
+
+        // Minimized windows have a zero-sized surface; skip the swap.
+        if size.width == 0 || size.height == 0 || w == 0 || h == 0 {
+            return;
+        }
+
+        let row_length = row_length.max(w.max(1));
+        let start = (src_y as usize * row_length as usize + src_x as usize) * 2;
+        let bytes = as_bytes(vram);
+        if start >= bytes.len() {
+            return;
+        }
+
+        let (vp_x, vp_y, vp_w, vp_h) = self.viewport(w, h);
 
         unsafe {
             self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
-
-            if w == 0 || h == 0 {
-                self.present();
-                return;
-            }
-
-            let scale = (size.width as f32 / w as f32).min(size.height as f32 / h as f32);
-            let vp_w = ((w as f32 * scale).round() as i32).max(1);
-            let vp_h = ((h as f32 * scale).round() as i32).max(1);
-            let vp_x = (size.width as i32 - vp_w) / 2;
-            let vp_y = (size.height as i32 - vp_h) / 2;
-
             self.gl.viewport(vp_x, vp_y, vp_w, vp_h);
 
             self.gl
                 .bind_texture(glow::TEXTURE_2D, Some(self.vram_texture));
+            self.gl
+                .pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_length as i32);
             self.gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                0,
-                0,
-                1024,
-                512,
+                src_x as i32,
+                src_y as i32,
+                w as i32,
+                h as i32,
                 glow::RGBA,
                 glow::UNSIGNED_SHORT_1_5_5_5_REV,
-                glow::PixelUnpackData::Slice(Some(as_bytes(vram))),
+                glow::PixelUnpackData::Slice(Some(&bytes[start..])),
             );
+            self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
 
             self.gl.use_program(Some(self.vram_program));
             self.gl.bind_vertex_array(Some(self.vram_vao));
@@ -298,15 +353,61 @@ impl Renderer {
                 .uniform_2_f32(self.src_size_location.as_ref(), w as f32, h as f32);
             self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
         }
-
-        self.present();
     }
 
-    fn present(&self) {
+    /// Reserves (or releases) space above the game image for the menu bar.
+    pub fn set_menu_height(&mut self, height: u32) {
+        self.menu_height = height;
+    }
+
+    pub fn draw_ui(&mut self, list: &ui::DrawList) {
+        let size = self.window.inner_size();
+        self.ui
+            .draw(&self.gl, size.width as f32, size.height as f32, list);
+    }
+
+    pub fn present(&self) {
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
         self.window.pre_present_notify();
-        self.surface
-            .swap_buffers(&self.context)
-            .expect("failed_to_swap_buffers");
+        if let Err(e) = self.surface.swap_buffers(&self.context) {
+            eprintln!("swap_buffers: {e}");
+        }
+    }
+
+    fn viewport(&self, w: u32, h: u32) -> (i32, i32, i32, i32) {
+        let size = self.window.inner_size();
+        let top = self.menu_height.min(size.height);
+        let avail_h = size.height.saturating_sub(top).max(1);
+        let w = w.max(1);
+        let h = h.max(1);
+
+        let (vp_w, vp_h) = match self.aspect {
+            AspectMode::Square => {
+                let scale = (size.width as f32 / w as f32).min(avail_h as f32 / h as f32);
+                (
+                    (w as f32 * scale).round() as i32,
+                    (h as f32 * scale).round() as i32,
+                )
+            }
+            AspectMode::Aspect4x3 => {
+                let scale = (size.width as f32 / 4.0).min(avail_h as f32 / 3.0);
+                ((4.0 * scale).round() as i32, (3.0 * scale).round() as i32)
+            }
+            AspectMode::Integer => {
+                let scale = (size.width / w).min(avail_h / h).max(1);
+                ((w * scale) as i32, (h * scale) as i32)
+            }
+        };
+
+        let vp_w = vp_w.max(1);
+        let vp_h = vp_h.max(1);
+        let vp_x = (size.width as i32 - vp_w) / 2;
+        let vp_y = top as i32 + (avail_h as i32 - vp_h) / 2;
+        (vp_x, vp_y, vp_w, vp_h)
     }
 }
 

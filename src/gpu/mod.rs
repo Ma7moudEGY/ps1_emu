@@ -142,17 +142,18 @@ impl Gpu {
                 self.display_vram_y_start,
                 width,
                 height,
+                1024,
             ),
             DisplayDepth::D24Bits => {
                 let frame = self.frame_24bit_as_15(width, height);
-                renderer.display_vram(&frame, 0, 0, width, height);
+                renderer.display_vram(&frame, 0, 0, width, height, width);
             }
         }
         self.pending_draws.clear();
     }
 
     fn frame_24bit_as_15(&self, width: u32, height: u32) -> Vec<u16> {
-        let mut out = vec![0u16; 1024 * 512];
+        let mut out = vec![0u16; width as usize * height as usize];
         let x0 = self.display_vram_x_start as usize;
         let y0 = self.display_vram_y_start as usize;
 
@@ -170,11 +171,59 @@ impl Gpu {
                 let g = byte(x * 3 + 1);
                 let b = byte(x * 3 + 2);
 
-                out[y * 1024 + x] = ((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)) as u16;
+                out[y * width as usize + x] =
+                    ((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)) as u16;
             }
         }
 
         out
+    }
+
+    /// Copies the current display area out as packed RGB, in the same colour
+    /// order the renderer uses.
+    pub fn display_rgb(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let width = self.display_width();
+        let height = self.display_height();
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        let x0 = self.display_vram_x_start as usize;
+        let y0 = self.display_vram_y_start as usize;
+        let mut out = Vec::with_capacity(width as usize * height as usize * 3);
+
+        match self.display_depth {
+            DisplayDepth::D15Bits => {
+                for y in 0..height as usize {
+                    let row = ((y0 + y) & 0x1ff) * 1024;
+                    for x in 0..width as usize {
+                        let pixel = self.vram[row + ((x0 + x) & 0x3ff)];
+                        let r = (pixel & 0x1f) as u8;
+                        let g = ((pixel >> 5) & 0x1f) as u8;
+                        let b = ((pixel >> 10) & 0x1f) as u8;
+                        out.push((r << 3) | (r >> 2));
+                        out.push((g << 3) | (g >> 2));
+                        out.push((b << 3) | (b >> 2));
+                    }
+                }
+            }
+            DisplayDepth::D24Bits => {
+                for y in 0..height as usize {
+                    let row = ((y0 + y) & 0x1ff) * 1024;
+                    for x in 0..width as usize {
+                        let byte = |i: usize| -> u8 {
+                            let half = self.vram[row + ((x0 + (i >> 1)) & 0x3ff)] as u32;
+                            ((half >> (8 * (i & 1))) & 0xff) as u8
+                        };
+                        out.push(byte(x * 3));
+                        out.push(byte(x * 3 + 1));
+                        out.push(byte(x * 3 + 2));
+                    }
+                }
+            }
+        }
+
+        Some((out, width, height))
     }
 
     fn display_width(&self) -> u32 {

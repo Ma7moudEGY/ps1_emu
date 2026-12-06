@@ -57,6 +57,16 @@ impl CdRom {
         self.int_mask & self.int_flags & 0x1f != 0
     }
 
+    /// Removes the loaded disc so it can be handed to a fresh `CdRom` on reset.
+    pub fn take_disc(&mut self) -> Option<Disc> {
+        self.disc.take()
+    }
+
+    /// Swaps the disc; the caller is expected to power-cycle the console.
+    pub fn set_disc(&mut self, disc: Option<Disc>) {
+        self.disc = disc;
+    }
+
     fn status(&self) -> u8 {
         let mut r = self.index;
 
@@ -143,15 +153,7 @@ impl CdRom {
     fn command(&mut self, cmd: u8) {
         let params: Vec<u8> = self.params.drain(..).collect();
         let s = self.stat;
-        println!(
-            "cd cmd {:02x} {:02x?} t={} data={} intf={} reading={}",
-            cmd,
-            params,
-            self.total_cycles,
-            self.data.len(),
-            self.int_flags,
-            self.reading
-        );
+        // cd cmd debug (disabled)
 
         match cmd {
             0x01 => self.respond(15_000, 3, vec![s]),
@@ -432,6 +434,20 @@ pub struct Disc {
 }
 
 impl Disc {
+    /// Loads a `.cue` sheet, or a raw `.bin`/`.iso`/`.img` image.
+    pub fn open(path: &Path) -> std::io::Result<Disc> {
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        match extension.as_str() {
+            "cue" => Disc::from_cue(path),
+            _ => Disc::from_bin(path),
+        }
+    }
+
     pub fn from_bin(path: &Path) -> std::io::Result<Disc> {
         let data = fs::read(path)?;
         let sector_size = if data.len() % 2352 == 0 {

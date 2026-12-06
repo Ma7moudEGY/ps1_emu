@@ -62,13 +62,36 @@ impl Interconnect {
         }
     }
 
+    /// Re-initialises all devices, keeping the loaded BIOS and disc.
+    pub fn reset(&mut self) {
+        self.ram = Ram::new();
+        self.scratchpad = Ram::with_size(1024);
+        self.dma = Dma::new();
+        self.gpu = Gpu::new();
+        self.interrupt_control = InterruptControl::new();
+        self.timers = Timers::new();
+
+        let disc = self.cdrom.take_disc();
+        self.cdrom = CdRom::new(disc);
+
+        self.joypad = Joypad::new();
+        self.spu = Spu::new();
+        self.mdec = Mdec::new();
+        self.mem_ctrl = [
+            0x1f000000, 0x1f802000, 0x0013243f, 0x00003022, 0x0013243f, 0x200931e1, 0x00020843,
+            0x00070777, 0x00031125,
+        ];
+        self.prev_vblank = false;
+        self.prev_dma_irq = false;
+        self.prev_cdrom_irq = false;
+    }
+
     pub fn load<T: Addressable>(&mut self, addr: u32) -> T {
         let abs_addr = map::mask_region(addr);
 
         if let Some(offset) = map::RAM.contains(abs_addr) {
             return self.ram.load(offset);
         }
-
         if let Some(offset) = map::BIOS.contains(abs_addr) {
             return self.bios.load(offset);
         }
@@ -419,6 +442,10 @@ impl Interconnect {
 
     pub fn joypad_mut(&mut self) -> &mut Joypad {
         &mut self.joypad
+    }
+
+    pub fn cdrom_mut(&mut self) -> &mut CdRom {
+        &mut self.cdrom
     }
 
     pub fn spu_take_samples(&mut self) -> Vec<f32> {

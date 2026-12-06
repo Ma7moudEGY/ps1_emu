@@ -68,6 +68,30 @@ impl Cpu {
         }
     }
 
+    /// Restores the CPU to its power-on state without touching the interconnect.
+    pub fn reset(&mut self) {
+        let mut regs = [0xdeadbeef; 32];
+        regs[0] = 0;
+        let pc = 0xbfc00000;
+
+        self.pc = pc;
+        self.next_pc = pc.wrapping_add(4);
+        self.regs = regs;
+        self.out_regs = regs;
+        self.load = (RegisterIndex(0), 0);
+        self.next_instruction = decode(Instruction::new(0x0));
+        self.hi = 0xdeadbeef;
+        self.lo = 0xdeadbeef;
+        self.sr = 0;
+        self.current_pc = pc;
+        self.cause = 0;
+        self.epc = 0;
+        self.branch = false;
+        self.delay_slot = false;
+        self.icache = [ICacheLine::new(); 256];
+        self.gte = Gte::new();
+    }
+
     pub fn debug_state(&self) -> (u32, u32, u32, u32) {
         // pc, t1 ($9), ra ($31), sr
         (self.pc, self.regs[9], self.regs[31], self.sr)

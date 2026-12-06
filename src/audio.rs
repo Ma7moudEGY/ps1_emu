@@ -1,6 +1,9 @@
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use cpal::{
@@ -19,6 +22,9 @@ const MAX_FRAMES: usize = 8192;
 pub struct AudioOutput {
     _stream: cpal::Stream,
     queue: Queue,
+    volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
 }
 
 impl AudioOutput {
@@ -35,10 +41,35 @@ impl AudioOutput {
             .unwrap()
             .resize(PREFILL_FRAMES * 2, 0.0);
 
+        let volume = Arc::new(AtomicU32::new(0.7f32.to_bits()));
+        let muted = Arc::new(AtomicBool::new(false));
+        let reset = Arc::new(AtomicBool::new(false));
+
         let stream = match sample_format {
-            SampleFormat::F32 => build::<f32>(&device, &config, queue.clone()),
-            SampleFormat::I16 => build::<i16>(&device, &config, queue.clone()),
-            SampleFormat::U16 => build::<u16>(&device, &config, queue.clone()),
+            SampleFormat::F32 => build::<f32>(
+                &device,
+                &config,
+                queue.clone(),
+                volume.clone(),
+                muted.clone(),
+                reset.clone(),
+            ),
+            SampleFormat::I16 => build::<i16>(
+                &device,
+                &config,
+                queue.clone(),
+                volume.clone(),
+                muted.clone(),
+                reset.clone(),
+            ),
+            SampleFormat::U16 => build::<u16>(
+                &device,
+                &config,
+                queue.clone(),
+                volume.clone(),
+                muted.clone(),
+                reset.clone(),
+            ),
             other => {
                 eprintln!("audio: unsupported sample format {other:?}");
                 return None;
@@ -55,7 +86,35 @@ impl AudioOutput {
         Some(AudioOutput {
             _stream: stream,
             queue,
+            volume,
+            muted,
+            reset,
         })
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        self.volume
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Relaxed))
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    /// Drops queued audio and lets the callback restart its interpolation state.
+    pub fn reset(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.clear();
+        queue.resize(PREFILL_FRAMES * 2, 0.0);
+        self.reset.store(true, Ordering::Relaxed);
     }
 
     pub fn push(&mut self, samples: &[f32]) {
@@ -77,6 +136,9 @@ fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     queue: Queue,
+    volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
 ) -> Option<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -93,6 +155,16 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
+                if reset.swap(false, Ordering::Relaxed) {
+                    resampler = Resampler::new();
+                }
+
+                let gain = if muted.load(Ordering::Relaxed) {
+                    0.0
+                } else {
+                    f32::from_bits(volume.load(Ordering::Relaxed))
+                };
+
                 let mut queue = queue.lock().unwrap();
 
                 for frame in data.chunks_mut(channels) {
@@ -127,10 +199,10 @@ where
                     }
 
                     if channels == 1 {
-                        frame[0] = T::from_sample((left + right) * 0.5);
+                        frame[0] = T::from_sample(((left + right) * 0.5 * gain).clamp(-1.0, 1.0));
                     } else {
-                        frame[0] = T::from_sample(left);
-                        frame[1] = T::from_sample(right);
+                        frame[0] = T::from_sample((left * gain).clamp(-1.0, 1.0));
+                        frame[1] = T::from_sample((right * gain).clamp(-1.0, 1.0));
 
                         for sample in frame.iter_mut().skip(2) {
                             *sample = T::from_sample(0.0);
