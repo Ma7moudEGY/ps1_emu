@@ -22,6 +22,16 @@ pub struct CdRom {
     filter_file: u8,
     filter_channel: u8,
     reading: bool,
+    /// CD-DA playback (Play command) is active.
+    playing: bool,
+    /// Set by the Mute command; audio is decoded but not output.
+    audio_muted: bool,
+    /// Decoded CD audio (XA-ADPCM and CD-DA), interleaved stereo at 44.1 kHz.
+    audio: Vec<f32>,
+    /// XA-ADPCM decoder history: `[channel][0]` newest, `[channel][1]` older.
+    xa_prev: [[i32; 2]; 2],
+    /// File/channel currently owned by the single XA decoder.
+    xa_current: Option<(u8, u8)>,
     data: VecDeque<u8>,
     sector_timer: u32,
     /// LBA of the newest sector read from the disc (GetlocL).
@@ -46,6 +56,11 @@ impl CdRom {
             filter_file: 0,
             filter_channel: 0,
             reading: false,
+            playing: false,
+            audio_muted: false,
+            audio: Vec::new(),
+            xa_prev: [[0; 2]; 2],
+            xa_current: None,
             data: VecDeque::new(),
             sector_timer: 0,
             last_sector_lba: None,
@@ -168,6 +183,19 @@ impl CdRom {
                 // Play / Forward / Backward
                 self.last_sector_lba = None;
                 self.reading = false;
+                self.playing = true;
+                self.sector_timer = 0;
+                self.reset_audio_decoder();
+
+                // Play may select a track directly instead of using Setloc.
+                if cmd == 0x03 {
+                    if let Some(track) = params.first().copied().map(bcd).filter(|t| *t != 0) {
+                        if let Some(start) = self.disc.as_ref().and_then(|d| d.track_start(track)) {
+                            self.lba = start;
+                        }
+                    }
+                }
+
                 self.stat = 0x82;
                 self.respond(15_000, 3, vec![s]);
             }
@@ -181,6 +209,7 @@ impl CdRom {
                 // Stop
                 self.last_sector_lba = None;
                 self.reading = false;
+                self.playing = false;
                 self.stat = 0x02;
                 self.respond(15_000, 3, vec![s]);
                 self.respond(1_000_000, 2, vec![0x02]);
@@ -202,6 +231,8 @@ impl CdRom {
                 self.sector_timer = 0;
                 self.last_sector_lba = None;
                 self.reading = true;
+                self.playing = false;
+                self.reset_audio_decoder();
                 self.stat = 0x22;
                 self.respond(15_000, 3, vec![s]);
             }
@@ -209,6 +240,8 @@ impl CdRom {
                 // Pause
                 self.data.clear();
                 self.reading = false;
+                self.playing = false;
+                self.reset_audio_decoder();
                 self.stat = 0x02;
                 self.respond(15_000, 3, vec![s]);
                 self.respond(1_000_000, 2, vec![0x02]);
@@ -218,8 +251,16 @@ impl CdRom {
                 self.respond(15_000, 3, vec![s]);
                 self.respond(900_000, 2, vec![0x02]);
             }
-            0x0B => self.respond(15_000, 3, vec![s]),
-            0x0C => self.respond(15_000, 3, vec![s]),
+            0x0B => {
+                // Mute (affects both CD-DA and XA-ADPCM output)
+                self.audio_muted = true;
+                self.respond(15_000, 3, vec![s]);
+            }
+            0x0C => {
+                // Demute
+                self.audio_muted = false;
+                self.respond(15_000, 3, vec![s]);
+            }
             0x0D => {
                 // Setfilter file, channel
                 self.filter_file = params.first().copied().unwrap_or(0);
@@ -305,6 +346,8 @@ impl CdRom {
             }
             0x15 => {
                 self.last_sector_lba = None;
+                self.playing = false;
+                self.reset_audio_decoder();
                 self.respond(15_000, 3, vec![s]);
                 self.respond(50_000, 2, vec![s]);
             }
@@ -332,6 +375,8 @@ impl CdRom {
                 // Reset
                 self.last_sector_lba = None;
                 self.reading = false;
+                self.playing = false;
+                self.reset_audio_decoder();
                 self.stat = 0x02;
                 self.respond(15_000, 3, vec![s]);
             }
@@ -349,7 +394,7 @@ impl CdRom {
         // A new sector replaces the buffer even if the host left unread bytes
         // (e.g. EDC/ECC when reading 12-byte header + 2048-byte data out of a
         // 2340-byte "whole sector" read). Only the previous INT1 must be acked.
-        if self.reading && self.int_flags == 0 {
+        if self.int_flags == 0 && (self.reading || self.playing) {
             self.sector_timer += cycles;
 
             // mode bit 7: double speed (2x) vs single speed (1x)
@@ -362,27 +407,10 @@ impl CdRom {
             if self.sector_timer >= sector_cycles {
                 self.sector_timer = 0;
 
-                // mode bit 5: whole sector (0x924 bytes) instead of 2048 data bytes
-                let whole = self.mode & 0x20 != 0;
-
-                let sub = self.disc.as_ref().and_then(|d| d.subheader(self.lba));
-                let filtered = self.mode & 0x08 != 0
-                    && sub.map_or(false, |sh| sh[2] & 0x04 != 0)
-                    && sub.map_or(false, |sh| {
-                        sh[0] != self.filter_file || sh[1] != self.filter_channel
-                    });
-
-                if filtered {
-                    // ADPCM sector for a different file/channel: consume it, no INT1.
-                    self.last_sector_lba = Some(self.lba);
-                    self.lba += 1;
-                } else if let Some(sec) = self.disc.as_ref().and_then(|d| d.sector(self.lba, whole))
-                {
-                    self.last_sector_lba = Some(self.lba);
-                    self.data = sec.into_iter().collect();
-                    self.int_flags = 1; // INT1
-                    self.result = VecDeque::from([self.stat]); // INT1 returns stat
-                    self.lba += 1;
+                if self.reading {
+                    self.read_sector();
+                } else {
+                    self.play_cdda_sector();
                 }
             }
         }
@@ -402,6 +430,149 @@ impl CdRom {
         self.busy = !self.pending.is_empty();
         self.int_flags = irq;
         self.result = bytes.into_iter().collect();
+    }
+
+    /// Delivers one data sector or routes it to the XA-ADPCM decoder.
+    fn read_sector(&mut self) {
+        let whole = self.mode & 0x20 != 0;
+        let filter_enabled = self.mode & 0x08 != 0;
+        let xa_enabled = self.mode & 0x40 != 0;
+
+        let sub = self.disc.as_ref().and_then(|d| d.subheader(self.lba));
+        // Real-time audio sectors are decoded by the drive and are never
+        // delivered to the CPU while XA-ADPCM is enabled.
+        let audio_realtime = sub.map_or(false, |sh| sh[2] & 0x44 == 0x44);
+
+        if audio_realtime && xa_enabled {
+            let mismatch = filter_enabled
+                && sub.map_or(false, |sh| {
+                    sh[0] != self.filter_file || sh[1] != self.filter_channel
+                });
+            if !mismatch {
+                if let Some(sh) = sub {
+                    self.decode_xa(self.lba, sh);
+                }
+            }
+            // Audio sectors produce no INT1, whether decoded or filtered out.
+            self.last_sector_lba = Some(self.lba);
+            self.lba += 1;
+            return;
+        }
+
+        if audio_realtime && filter_enabled {
+            // ADPCM disabled but filtering on: the sector is dropped silently.
+            self.last_sector_lba = Some(self.lba);
+            self.lba += 1;
+            return;
+        }
+
+        if let Some(sec) = self.disc.as_ref().and_then(|d| d.sector(self.lba, whole)) {
+            self.last_sector_lba = Some(self.lba);
+            self.data = sec.into_iter().collect();
+            self.int_flags = 1; // INT1
+            self.result = VecDeque::from([self.stat]); // INT1 returns stat
+            self.lba += 1;
+        }
+    }
+
+    /// Streams one 2352-byte CD-DA sector into the audio output.
+    fn play_cdda_sector(&mut self) {
+        let Some(raw) = self.disc.as_ref().and_then(|d| d.audio_sector(self.lba)) else {
+            self.playing = false;
+            self.stat = 0x02;
+            return;
+        };
+
+        // 588 stereo frames; double speed drops half the samples (as hardware).
+        let frames = if self.mode & 0x80 != 0 { 294 } else { 588 };
+
+        if !self.audio_muted {
+            for i in 0..frames {
+                let l = i16::from_le_bytes([raw[i * 4], raw[i * 4 + 1]]);
+                let r = i16::from_le_bytes([raw[i * 4 + 2], raw[i * 4 + 3]]);
+                self.audio.push(l as f32 / 32768.0);
+                self.audio.push(r as f32 / 32768.0);
+            }
+        }
+
+        self.last_sector_lba = Some(self.lba);
+        self.lba += 1;
+    }
+
+    /// Decodes one Mode2 XA-ADPCM sector and resamples it to 44.1 kHz.
+    fn decode_xa(&mut self, lba: u32, sub: [u8; 4]) {
+        let file = sub[0];
+        let channel = sub[1];
+        let coding = sub[3];
+        let eof = sub[2] & 0x80 != 0;
+
+        // A single decoder plays one file/channel at a time.
+        match self.xa_current {
+            None => {
+                // Skip junk files with channel 255 (seen on some discs) unless
+                // the game explicitly selected channel 255.
+                if channel == 255 && (self.mode & 0x08 == 0 || self.filter_channel != 255) {
+                    return;
+                }
+                self.xa_current = Some((file, channel));
+                self.xa_prev = [[0; 2]; 2];
+            }
+            Some(current) if current != (file, channel) => return,
+            Some(_) => {}
+        }
+
+        let stereo = coding & 0x01 != 0;
+        let half_rate = (coding >> 2) & 0x03 == 1;
+        let eight_bit = (coding >> 4) & 0x03 == 1;
+
+        if !eight_bit {
+            if let Some(raw) = self.disc.as_ref().and_then(|d| d.sector(lba, true)) {
+                if let Some(data) = raw.get(12..12 + 2304) {
+                    let frames = decode_xa4(data, stereo, &mut self.xa_prev);
+                    let out_frames = if half_rate {
+                        frames.len() * 7 / 3
+                    } else {
+                        frames.len() * 7 / 6
+                    };
+                    if !self.audio_muted {
+                        self.resample_append(&frames, out_frames);
+                    }
+                }
+            }
+        }
+
+        if eof {
+            self.xa_current = None;
+        }
+    }
+
+    fn resample_append(&mut self, input: &[(i32, i32)], out_frames: usize) {
+        if input.is_empty() || out_frames == 0 {
+            return;
+        }
+
+        let step = input.len() as f64 / out_frames as f64;
+        for n in 0..out_frames {
+            let pos = n as f64 * step;
+            let index = pos as usize;
+            let frac = pos - index as f64;
+            let a = input[index.min(input.len() - 1)];
+            let b = input[(index + 1).min(input.len() - 1)];
+            let l = a.0 as f64 + (b.0 - a.0) as f64 * frac;
+            let r = a.1 as f64 + (b.1 - a.1) as f64 * frac;
+            self.audio.push(l as f32 / 32768.0);
+            self.audio.push(r as f32 / 32768.0);
+        }
+    }
+
+    fn reset_audio_decoder(&mut self) {
+        self.xa_prev = [[0; 2]; 2];
+        self.xa_current = None;
+    }
+
+    /// Hands the decoded CD audio to the mixer and clears the buffer.
+    pub fn take_audio(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.audio)
     }
 
     pub fn data_len(&self) -> usize {
@@ -700,6 +871,16 @@ impl Disc {
         }
     }
 
+    pub fn audio_sector(&self, lba: u32) -> Option<&[u8]> {
+        let track = self.tracks.iter().rev().find(|t| lba >= t.start_lba)?;
+        if track.mode != TrackMode::Audio {
+            return None;
+        }
+        let rel = (lba - track.start_lba) as usize;
+        let sec = track.file_offset as usize + rel * self.sector_size;
+        self.data.get(sec..sec + self.sector_size)
+    }
+
     pub fn user_data(&self, lba: u32) -> Option<[u8; 2048]> {
         self.sector(lba, false)?.try_into().ok()
     }
@@ -730,3 +911,53 @@ fn msf(lba: u32) -> (u8, u8, u8) {
 }
 
 const SECTOR_CYCLES: u32 = 225_792; // 2x speed: 33868800 * 2352 / 4 / 44100 / 2
+
+/// `(positive, negative)` coefficients for the four CD-XA ADPCM filters.
+const XA_FILTER: [(i32, i32); 4] = [(0, 0), (60, 0), (115, -52), (98, -55)];
+
+/// Decodes the 18 sound groups of a Mode2 XA-ADPCM sector (4-bit formats).
+///
+/// Returns interleaved frames as `(left, right)`; mono sectors are duplicated
+/// into both channels. `prev` holds the two-sample predictor history for each
+/// channel so it can continue across sector boundaries.
+fn decode_xa4(data: &[u8], stereo: bool, prev: &mut [[i32; 2]; 2]) -> Vec<(i32, i32)> {
+    let mut frames = Vec::with_capacity(if stereo { 2016 } else { 4032 });
+
+    for group in data.chunks_exact(128) {
+        for blk in 0..4 {
+            let mut left = [0i32; 28];
+
+            for nibble in 0..2 {
+                let param = group[4 + blk * 2 + nibble];
+                let shift = 12 - (param & 0x0f) as i32;
+                let (f0, f1) = XA_FILTER[((param >> 4) & 0x03) as usize];
+                let channel = if stereo { nibble as usize } else { 0 };
+
+                for j in 0..28 {
+                    let byte = group[16 + j * 4 + blk];
+                    let nib = ((byte >> (nibble * 4)) & 0x0f) as i32;
+                    // Sign-extend the 4-bit sample.
+                    let nib = (nib << 28) >> 28;
+                    let sample = (nib << shift)
+                        + ((prev[channel][0] * f0 + prev[channel][1] * f1 + 32) >> 6);
+                    let sample = sample.clamp(-32768, 32767);
+
+                    prev[channel][1] = prev[channel][0];
+                    prev[channel][0] = sample;
+
+                    if stereo {
+                        if nibble == 0 {
+                            left[j] = sample;
+                        } else {
+                            frames.push((left[j], sample));
+                        }
+                    } else {
+                        frames.push((sample, sample));
+                    }
+                }
+            }
+        }
+    }
+
+    frames
+}

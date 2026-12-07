@@ -455,6 +455,9 @@ impl Interconnect {
     pub fn sync(&mut self, cycles: u32) {
         self.gpu.sync(cycles);
         self.cdrom.sync(cycles);
+
+        let cd_audio = self.cdrom.take_audio();
+        self.spu.push_cd_audio(&cd_audio);
         self.spu.sync(cycles);
 
         if self.gpu.in_vblank && !self.prev_vblank {

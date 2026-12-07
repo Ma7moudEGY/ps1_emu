@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::interconnect::Addressable;
 
 const SPU_RAM_SIZE: usize = 512 * 1024;
@@ -157,6 +159,8 @@ pub struct Spu {
     rev_right: bool,
     rev_out_l: i32,
     rev_out_r: i32,
+    /// CD audio (XA-ADPCM / CD-DA) frames waiting to be mixed, at 44.1 kHz.
+    cd_audio: VecDeque<f32>,
 }
 
 impl Spu {
@@ -179,6 +183,7 @@ impl Spu {
             rev_right: false,
             rev_out_l: 0,
             rev_out_r: 0,
+            cd_audio: VecDeque::new(),
         }
     }
 
@@ -631,6 +636,9 @@ impl Spu {
 
     fn render_sample(&mut self) {
         let spucnt = self.reg16(SPUCNT);
+        let cd_l = self.cd_audio.pop_front().unwrap_or(0.0);
+        let cd_r = self.cd_audio.pop_front().unwrap_or(0.0);
+
         if spucnt & 0x8000 == 0 || spucnt & 0x4000 == 0 {
             self.out.push(0.0);
             self.out.push(0.0);
@@ -667,6 +675,17 @@ impl Spu {
         // Reverb runs every tick (even with all voices off) so its tail rings out.
         self.run_reverb(rev_in_l.clamp(-32768, 32767), rev_in_r.clamp(-32768, 32767));
 
+        // CD audio bypasses the voice mixer but goes through its own volume
+        // registers before the main volume.
+        if spucnt & 0x0001 != 0 {
+            let cd_l = (cd_l * 32768.0).clamp(-32768.0, 32767.0) as i32;
+            let cd_r = (cd_r * 32768.0).clamp(-32768.0, 32767.0) as i32;
+            let vol_l = cd_volume(self.reg16(0x1b0));
+            let vol_r = cd_volume(self.reg16(0x1b2));
+            mix_l += (cd_l * vol_l) >> 15;
+            mix_r += (cd_r * vol_r) >> 15;
+        }
+
         // The mixer saturates before the main volume is applied.
         let mix_l = (mix_l + self.rev_out_l).clamp(-32768, 32767);
         let mix_r = (mix_r + self.rev_out_r).clamp(-32768, 32767);
@@ -696,6 +715,22 @@ impl Spu {
         std::mem::take(&mut self.out)
     }
 
+    /// Queues decoded CD audio (interleaved stereo at 44.1 kHz) for the mixer.
+    pub fn push_cd_audio(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+
+        self.cd_audio.extend(samples.iter().copied());
+
+        // Keep latency bounded if the drive briefly outruns the mixer.
+        const MAX: usize = 8192 * 2;
+        if self.cd_audio.len() > MAX {
+            let excess = self.cd_audio.len() - MAX;
+            self.cd_audio.drain(..excess);
+        }
+    }
+
     pub fn dma_write(&mut self, word: u32) {
         self.dma_bytes += 4;
         for i in 0..4 {
@@ -723,6 +758,11 @@ impl Spu {
         self.addr = self.addr.wrapping_add(1);
         b
     }
+}
+
+/// Converts a CD audio volume register (signed 16-bit, 0x7FFF = unity).
+fn cd_volume(raw: u16) -> i32 {
+    raw as i16 as i32
 }
 
 /// Updates a volume (fixed or sweep mode) by one 44.1 kHz tick.
