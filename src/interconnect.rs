@@ -74,7 +74,7 @@ impl Interconnect {
         let disc = self.cdrom.take_disc();
         self.cdrom = CdRom::new(disc);
 
-        self.joypad = Joypad::new();
+        self.joypad.reset_console();
         self.spu = Spu::new();
         self.mdec = Mdec::new();
         self.mem_ctrl = [

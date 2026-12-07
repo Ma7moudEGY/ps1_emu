@@ -23,6 +23,7 @@ mod interconnect;
 mod interrupts;
 mod joypad;
 mod mdec;
+mod memcard;
 mod memory;
 mod spu;
 mod timers;
@@ -60,6 +61,7 @@ struct App {
     last_tick: Instant,
     fps_start: Instant,
     last_title: Instant,
+    last_card_save: Instant,
     title_dirty: bool,
     started: Instant,
 }
@@ -92,6 +94,7 @@ impl App {
             last_tick: now,
             fps_start: now,
             last_title: now,
+            last_card_save: now,
             title_dirty: true,
             started: now,
         }
@@ -183,6 +186,13 @@ impl App {
 
         self.input.poll();
         self.input.apply(self.cpu.interconnect_mut().joypad_mut());
+
+        // Memory cards are battery-backed SRAM: flush changed sectors
+        // periodically rather than on every write.
+        if now.saturating_duration_since(self.last_card_save) >= Duration::from_secs(2) {
+            self.last_card_save = now;
+            self.save_memory_card();
+        }
 
         if simulated {
             self.request_redraw();
@@ -309,6 +319,14 @@ impl App {
         }
     }
 
+    fn save_memory_card(&mut self) {
+        if let Some(card) = self.cpu.interconnect_mut().joypad_mut().card_mut() {
+            if let Err(e) = card.save_if_dirty() {
+                eprintln!("memcard: save failed: {e}");
+            }
+        }
+    }
+
     fn apply_audio(&self) {
         if let Some(audio) = &self.audio {
             audio.set_volume(self.settings.volume);
@@ -415,6 +433,7 @@ impl App {
             }
             menu::Command::Quit => {
                 self.settings.save();
+                self.save_memory_card();
                 event_loop.exit();
             }
             menu::Command::Aspect(aspect) => self.set_aspect(aspect),
@@ -503,6 +522,7 @@ impl App {
             match code {
                 KeyCode::Escape => {
                     self.settings.save();
+                    self.save_memory_card();
                     event_loop.exit();
                     return;
                 }
@@ -573,6 +593,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.settings.save();
+        self.save_memory_card();
     }
 }
 
@@ -610,6 +631,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 self.settings.save();
+                self.save_memory_card();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
@@ -725,7 +747,8 @@ fn main() {
         }
     };
     let cdrom = cdrom::CdRom::new(disc);
-    let joypad = joypad::Joypad::new();
+    let mut joypad = joypad::Joypad::new();
+    joypad.set_card(Some(memcard::MemoryCard::open("memcards/slot1.mcr")));
     let spu = spu::Spu::new();
     let inter = interconnect::Interconnect::new(
         bios,

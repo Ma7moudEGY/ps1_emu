@@ -2,6 +2,7 @@
 use std::collections::VecDeque;
 
 use crate::interconnect::Addressable;
+use crate::memcard::MemoryCard;
 
 /// Cycles between writing a byte and its reply / ACK appearing.
 const ACK_DELAY: u32 = 1100;
@@ -23,6 +24,9 @@ pub struct Joypad {
     buttons: u16,
     /// Position inside the current pad conversation.
     phase: u8,
+    /// Set after the memory-card address byte selects slot 1.
+    card_active: bool,
+    card: Option<MemoryCard>,
     pending: Option<Pending>,
     ack_timer: u32,
     /// JOY_STAT bit 9.
@@ -40,11 +44,45 @@ impl Joypad {
             baud: 0,
             buttons: 0xffff,
             phase: 0,
+            card_active: false,
+            card: None,
             pending: None,
             ack_timer: 0,
             irq_flag: false,
             irq_raised: false,
         }
+    }
+
+    /// Attaches (or removes) the slot-1 memory card.
+    pub fn set_card(&mut self, card: Option<MemoryCard>) {
+        self.card = card;
+        self.card_active = false;
+    }
+
+    pub fn card_mut(&mut self) -> Option<&mut MemoryCard> {
+        self.card.as_mut()
+    }
+
+    /// Resets serial state for a console reset, keeping the card data.
+    pub fn reset_console(&mut self) {
+        self.reset_serial();
+        self.buttons = 0xffff;
+        if let Some(card) = &mut self.card {
+            card.reset_console();
+        }
+    }
+
+    fn reset_serial(&mut self) {
+        self.rx.clear();
+        self.mode = 0;
+        self.ctrl = 0;
+        self.baud = 0;
+        self.phase = 0;
+        self.card_active = false;
+        self.pending = None;
+        self.ack_timer = 0;
+        self.irq_flag = false;
+        self.irq_raised = false;
     }
 
     fn stat(&self) -> u32 {
@@ -107,21 +145,20 @@ impl Joypad {
             0xa => {
                 if v & 0x40 != 0 {
                     // soft reset
-                    self.rx.clear();
-                    self.mode = 0;
-                    self.ctrl = 0;
-                    self.baud = 0;
-                    self.phase = 0;
-                    self.pending = None;
-                    self.ack_timer = 0;
-                    self.irq_flag = false;
-                    self.irq_raised = false;
+                    self.reset_serial();
+                    if let Some(card) = &mut self.card {
+                        card.reset_transfer();
+                    }
                 } else {
                     // changing /SELECT restarts the pad conversation
                     let was_selected = self.ctrl & (1 << 1) != 0;
                     let now_selected = v & (1 << 1) != 0;
                     if was_selected != now_selected {
                         self.phase = 0;
+                        self.card_active = false;
+                        if let Some(card) = &mut self.card {
+                            card.reset_transfer();
+                        }
                     }
 
                     // bit 4 acknowledges the IRQ flag, it is not stored
@@ -138,13 +175,31 @@ impl Joypad {
         }
     }
 
-    /// Returns (reply byte, whether the pad acknowledges this byte).
+    /// Returns (reply byte, whether the device acknowledges this byte).
     fn transfer(&mut self, out: u8) -> (u8, bool) {
+        if self.card_active {
+            return match &mut self.card {
+                Some(card) => card.transfer(out),
+                None => (0xff, false),
+            };
+        }
+
         match (self.phase, out) {
             // address byte: the pad answers with high-Z (FF)
             (0, 0x01) => {
                 self.phase = 1;
                 (0xff, true)
+            }
+            // memory card address: hand the whole conversation to the card
+            (0, 0x81) => {
+                if let Some(card) = &mut self.card {
+                    card.reset_transfer();
+                    self.card_active = true;
+                    card.transfer(out)
+                } else {
+                    self.phase = 5;
+                    (0xff, false)
+                }
             }
             // read command: ID low byte, 0x41 = digital pad
             (1, 0x42) => {
