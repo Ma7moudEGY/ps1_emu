@@ -339,7 +339,7 @@ Audio: SPU + cpal output\r
 BIOS: SCPH1001";
 
 /// Win32 filter string; `wide()` appends the final terminator.
-const DISC_FILTER: &str = "Disc images\0*.cue;*.bin;*.iso;*.img\0All files\0*.*\0";
+const DISC_FILTER: &str = "Disc images\0*.cue;*.bin;*.iso;*.img;*.cdz\0All files\0*.*\0";
 
 #[derive(Clone, Copy)]
 struct Rect {

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 cpal = "0.15"
+flate2 = "1"
 gilrs = "0.11.2"
 glow = "0.18.0"
 glutin = "0.32.3"

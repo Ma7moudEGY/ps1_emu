@@ -1,9 +1,11 @@
 use std::{
     collections::VecDeque,
-    fs::{self},
-    io::{Error, ErrorKind::InvalidData},
-    path::{Path, PathBuf},
+    fs::{self, File},
+    io::{self, BufReader, Error, ErrorKind::InvalidData, Read, Seek, SeekFrom},
+    path::Path,
 };
+
+use flate2::read::ZlibDecoder;
 
 use crate::interconnect::Addressable;
 
@@ -605,8 +607,13 @@ pub struct Disc {
 }
 
 impl Disc {
-    /// Loads a `.cue` sheet, or a raw `.bin`/`.iso`/`.img` image.
+    /// Loads a `.cue` sheet, a raw `.bin`/`.iso`/`.img` image, or a `.cdz`
+    /// compressed image (detected by its `CDZ` magic regardless of extension).
     pub fn open(path: &Path) -> std::io::Result<Disc> {
+        if has_cdz_magic(path)? {
+            return Disc::from_cdz(path);
+        }
+
         let extension = path
             .extension()
             .and_then(|e| e.to_str())
@@ -615,6 +622,7 @@ impl Disc {
 
         match extension.as_str() {
             "cue" => Disc::from_cue(path),
+            "cdz" => Disc::from_cdz(path),
             _ => Disc::from_bin(path),
         }
     }
@@ -637,6 +645,179 @@ impl Disc {
                 file_offset: 0,
                 mode: TrackMode::Mode2,
             }],
+            sector_size,
+        })
+    }
+
+    /// Loads a `.cdz` image: a `CDZ` header followed by one or more chunks
+    /// whose bodies are zlib-compressed 64 KiB blocks.
+    pub fn from_cdz(path: &Path) -> std::io::Result<Disc> {
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut id = [0u8; 4];
+        reader.read_exact(&mut id)?;
+
+        if &id[..3] != b"CDZ" {
+            return Err(Error::new(InvalidData, "not_a_cdz_file"));
+        }
+
+        let mut bin: Option<Vec<u8>> = None;
+        let mut cue: Option<String> = None;
+
+        if id[3] >= 1 {
+            // v2+: each chunk is tagged with its contents (`BIN`, `CUE`, ...).
+            loop {
+                let mut head = [0u8; 12];
+                let mut got = 0;
+
+                while got < head.len() {
+                    match reader.read(&mut head[got..])? {
+                        0 => break,
+                        n => got += n,
+                    }
+                }
+
+                if got == 0 {
+                    break;
+                }
+
+                if got < head.len() {
+                    return Err(Error::new(InvalidData, "truncated_cdz_chunk"));
+                }
+
+                let tag = &head[..4];
+                let kind = &tag[..3];
+
+                if tag[3] != 0
+                    || !(kind == b"BIN"
+                        || kind == b"CUE"
+                        || kind == b"CCD"
+                        || kind == b"MDS")
+                {
+                    return Err(Error::new(InvalidData, "bad_cdz_chunk_id"));
+                }
+
+                let chunk_size = u64::from_le_bytes(head[4..12].try_into().unwrap());
+
+                let mut zhead = [0u8; 12];
+                reader.read_exact(&mut zhead)?;
+
+                if &zhead[..4] != b"ZLIB" {
+                    return Err(Error::new(InvalidData, "unsupported_cdz_compression"));
+                }
+
+                let total = u64::from_le_bytes(zhead[4..12].try_into().unwrap()) as usize;
+                let (data, body_len, _) = read_cdz_blocks(&mut reader, total)?;
+
+                if kind == b"BIN" {
+                    bin = Some(data);
+                } else if kind == b"CUE" {
+                    cue = Some(cue_text(&data));
+                }
+                // `chunk_size` covers the `ZLIB` header through the chunk footer.
+                let consumed = 12 + body_len;
+
+                if chunk_size < consumed as u64 {
+                    return Err(Error::new(InvalidData, "bad_cdz_chunk_size"));
+                }
+
+                reader.seek(SeekFrom::Current((chunk_size - consumed as u64) as i64))?;
+            }
+        } else {
+            // v0/v1: two untagged chunks, cue first and bin second.
+            let mut chunks = Vec::new();
+
+            for chunk_index in 0..2 {
+                let mut first = [0u8; 4];
+
+                match reader.read_exact(&mut first) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e),
+                }
+
+                let v1 = &first == b"ZLIB";
+                let total = if v1 {
+                    let mut size = [0u8; 8];
+                    reader.read_exact(&mut size)?;
+                    u64::from_le_bytes(size) as usize
+                } else {
+                    u32::from_le_bytes(first) as usize
+                };
+
+                let (data, _body_len, blocks) = read_cdz_blocks(&mut reader, total)?;
+
+                if !v1 && chunk_index == 1 {
+                    // v0 stores a 4-byte directory entry per block in the BIN chunk.
+                    reader.seek(SeekFrom::Current(blocks as i64 * 4))?;
+                }
+
+                chunks.push(data);
+            }
+
+            let mut iter = chunks.into_iter();
+            let first = iter.next();
+            let second = iter.next();
+
+            match (first, second) {
+                (Some(a), Some(b)) => {
+                    let (cue_data, bin_data) = match (looks_like_cue(&a), looks_like_cue(&b)) {
+                        (true, false) => (Some(a), b),
+                        (false, true) => (Some(b), a),
+                        _ => (Some(a), b),
+                    };
+
+                    cue = cue_data.map(|data| cue_text(&data));
+                    bin = Some(bin_data);
+                }
+                (Some(a), None) => {
+                    if looks_like_cue(&a) {
+                        cue = Some(cue_text(&a));
+                    } else {
+                        bin = Some(a);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let data = bin.ok_or_else(|| Error::new(InvalidData, "cdz_has_no_bin_chunk"))?;
+
+        let (tracks, sector_size) = match cue {
+            Some(text) => {
+                let sheet = parse_cue(&text)?;
+                (sheet.tracks, sheet.sector_size)
+            }
+            None => {
+                let sector_size = if data.len() % 2352 == 0 {
+                    2352
+                } else if data.len() % 2048 == 0 {
+                    2048
+                } else {
+                    return Err(Error::new(InvalidData, "bad_cdz_bin_size"));
+                };
+
+                (
+                    vec![Track {
+                        number: 1,
+                        start_lba: 0,
+                        file_offset: 0,
+                        mode: TrackMode::Mode2,
+                    }],
+                    sector_size,
+                )
+            }
+        };
+
+        if data.len() % sector_size != 0 {
+            return Err(Error::new(
+                InvalidData,
+                "cdz_bin_size_not_multiple_of_sector_size",
+            ));
+        }
+
+        Ok(Disc {
+            data,
+            tracks,
             sector_size,
         })
     }
@@ -671,125 +852,24 @@ impl Disc {
 
     pub fn from_cue(path: &Path) -> std::io::Result<Disc> {
         let text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&text)?;
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = sheet
+            .file_name
+            .ok_or_else(|| Error::new(InvalidData, "cue_has_no_file"))?;
+        let data = fs::read(dir.join(name))?;
 
-        let mut bin_path: Option<PathBuf> = None;
-        let mut tracks: Vec<Track> = Vec::new();
-        let mut pending: Option<(u8, TrackMode)> = None;
-        let mut sector_size: Option<usize> = None;
-
-        for line in text.lines() {
-            let line = line.trim();
-
-            if line.is_empty() {
-                continue;
-            }
-
-            let (kw, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            let kw = kw.to_ascii_uppercase();
-            let rest = rest.trim();
-
-            match kw.as_str() {
-                "FILE" => {
-                    if bin_path.is_some() {
-                        return Err(Error::new(
-                            InvalidData,
-                            "cue_with_multiple_files_unsupported",
-                        ));
-                    }
-
-                    let name = if let Some(s) = rest.strip_prefix('"') {
-                        s.split('"').next().unwrap_or("")
-                    } else {
-                        rest.split_whitespace().next().unwrap_or("")
-                    };
-
-                    if name.is_empty() {
-                        return Err(Error::new(InvalidData, "cue_file_has_no_name"));
-                    }
-
-                    bin_path = Some(dir.join(name));
-                }
-                "TRACK" => {
-                    let mut it = rest.split_whitespace();
-
-                    let number = it
-                        .next()
-                        .and_then(|s| s.parse::<u8>().ok())
-                        .ok_or_else(|| Error::new(InvalidData, "bad_cue_track_number"))?;
-
-                    let (mode, size) = match it.next() {
-                        Some(m) if m.eq_ignore_ascii_case("AUDIO") => (TrackMode::Audio, 2352),
-                        Some(m) if m.eq_ignore_ascii_case("MODE1/2352") => (TrackMode::Mode1, 2352),
-                        Some(m) if m.eq_ignore_ascii_case("MODE2/2352") => (TrackMode::Mode2, 2352),
-                        Some(m) if m.eq_ignore_ascii_case("MODE1/2048") => (TrackMode::Mode1, 2048),
-                        Some(m) => {
-                            return Err(Error::new(
-                                InvalidData,
-                                format!("unsupported_cue_track_mode_{}", m),
-                            ));
-                        }
-                        None => return Err(Error::new(InvalidData, "cue_track_has_no_mode")),
-                    };
-
-                    if let Some(existing) = sector_size {
-                        if existing != size {
-                            return Err(Error::new(InvalidData, "cue_mixed_sector_sizes"));
-                        }
-                    }
-                    sector_size = Some(size);
-
-                    pending = Some((number, mode));
-                }
-                "INDEX" => {
-                    let Some((number, mode)) = pending else {
-                        continue;
-                    };
-
-                    let mut it = rest.split_whitespace();
-                    let index = it.next();
-
-                    if index != Some("01") {
-                        continue;
-                    }
-
-                    let msf = it
-                        .next()
-                        .and_then(parse_msf)
-                        .ok_or_else(|| Error::new(InvalidData, "bad_cue_index_msf"))?;
-
-                    tracks.push(Track {
-                        number: number,
-                        start_lba: msf.saturating_sub(150),
-                        file_offset: 0,
-                        mode: mode,
-                    });
-
-                    pending = None;
-                }
-                _ => {}
-            }
-        }
-
-        let bin_path = bin_path.ok_or_else(|| Error::new(InvalidData, "cue_has_no_file"))?;
-        let sector_size =
-            sector_size.ok_or_else(|| Error::new(InvalidData, "cue_has_no_tracks"))?;
-
-        let data = fs::read(bin_path)?;
-
-        if data.len() % sector_size != 0 {
+        if data.len() % sheet.sector_size != 0 {
             return Err(Error::new(
                 InvalidData,
                 "bin_size_not_multiple_of_sector_size",
             ));
         }
 
-        tracks.sort_by_key(|t| t.start_lba);
-
         Ok(Disc {
             data,
-            tracks,
-            sector_size,
+            tracks: sheet.tracks,
+            sector_size: sheet.sector_size,
         })
     }
 
@@ -884,6 +964,194 @@ impl Disc {
     pub fn user_data(&self, lba: u32) -> Option<[u8; 2048]> {
         self.sector(lba, false)?.try_into().ok()
     }
+}
+
+struct CueSheet {
+    file_name: Option<String>,
+    tracks: Vec<Track>,
+    sector_size: usize,
+}
+
+fn parse_cue(text: &str) -> std::io::Result<CueSheet> {
+    let mut file_name: Option<String> = None;
+    let mut tracks: Vec<Track> = Vec::new();
+    let mut pending: Option<(u8, TrackMode)> = None;
+    let mut sector_size: Option<usize> = None;
+
+    for line in text.lines() {
+        let line = line.trim();
+
+        if line.is_empty() {
+            continue;
+        }
+
+        let (kw, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let kw = kw.to_ascii_uppercase();
+        let rest = rest.trim();
+
+        match kw.as_str() {
+            "FILE" => {
+                if file_name.is_some() {
+                    return Err(Error::new(
+                        InvalidData,
+                        "cue_with_multiple_files_unsupported",
+                    ));
+                }
+
+                let name = if let Some(s) = rest.strip_prefix('"') {
+                    s.split('"').next().unwrap_or("")
+                } else {
+                    rest.split_whitespace().next().unwrap_or("")
+                };
+
+                if name.is_empty() {
+                    return Err(Error::new(InvalidData, "cue_file_has_no_name"));
+                }
+
+                file_name = Some(name.to_string());
+            }
+            "TRACK" => {
+                let mut it = rest.split_whitespace();
+
+                let number = it
+                    .next()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .ok_or_else(|| Error::new(InvalidData, "bad_cue_track_number"))?;
+
+                let (mode, size) = match it.next() {
+                    Some(m) if m.eq_ignore_ascii_case("AUDIO") => (TrackMode::Audio, 2352),
+                    Some(m) if m.eq_ignore_ascii_case("MODE1/2352") => (TrackMode::Mode1, 2352),
+                    Some(m) if m.eq_ignore_ascii_case("MODE2/2352") => (TrackMode::Mode2, 2352),
+                    Some(m) if m.eq_ignore_ascii_case("MODE1/2048") => (TrackMode::Mode1, 2048),
+                    Some(m) => {
+                        return Err(Error::new(
+                            InvalidData,
+                            format!("unsupported_cue_track_mode_{}", m),
+                        ));
+                    }
+                    None => return Err(Error::new(InvalidData, "cue_track_has_no_mode")),
+                };
+
+                if let Some(existing) = sector_size {
+                    if existing != size {
+                        return Err(Error::new(InvalidData, "cue_mixed_sector_sizes"));
+                    }
+                }
+                sector_size = Some(size);
+
+                pending = Some((number, mode));
+            }
+            "INDEX" => {
+                let Some((number, mode)) = pending else {
+                    continue;
+                };
+
+                let mut it = rest.split_whitespace();
+                let index = it.next();
+
+                if index != Some("01") {
+                    continue;
+                }
+
+                let msf = it
+                    .next()
+                    .and_then(parse_msf)
+                    .ok_or_else(|| Error::new(InvalidData, "bad_cue_index_msf"))?;
+
+                tracks.push(Track {
+                    number: number,
+                    start_lba: msf.saturating_sub(150),
+                    file_offset: 0,
+                    mode: mode,
+                });
+
+                pending = None;
+            }
+            _ => {}
+        }
+    }
+
+    let sector_size = sector_size.ok_or_else(|| Error::new(InvalidData, "cue_has_no_tracks"))?;
+    tracks.sort_by_key(|t| t.start_lba);
+
+    Ok(CueSheet {
+        file_name,
+        tracks,
+        sector_size,
+    })
+}
+
+fn has_cdz_magic(path: &Path) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 4];
+    let mut got = 0;
+
+    while got < magic.len() {
+        match file.read(&mut magic[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+
+    Ok(got == 4 && &magic[..3] == b"CDZ")
+}
+
+/// Reads the zlib block body of a CDZ chunk.
+///
+/// Returns the decompressed bytes, the number of bytes read from `reader`, and
+/// the block count.
+fn read_cdz_blocks<R: Read>(
+    reader: &mut R,
+    total: usize,
+) -> std::io::Result<(Vec<u8>, usize, u32)> {
+    if total > 2_000_000_000 {
+        return Err(Error::new(InvalidData, "cdz_chunk_too_large"));
+    }
+
+    let mut header = [0u8; 4];
+    reader.read_exact(&mut header)?;
+    let blocks = u32::from_le_bytes(header);
+    let mut body_len = 4usize;
+    let mut out = Vec::with_capacity(total);
+
+    for _ in 0..blocks {
+        let mut sizes = [0u8; 8];
+        reader.read_exact(&mut sizes)?;
+        let compressed_size = u32::from_le_bytes(sizes[..4].try_into().unwrap()) as usize;
+        let decompressed_size = u32::from_le_bytes(sizes[4..].try_into().unwrap()) as usize;
+
+        if compressed_size > (1 << 24)
+            || decompressed_size > (1 << 24)
+            || out.len() + decompressed_size > total
+        {
+            return Err(Error::new(InvalidData, "bad_cdz_block_size"));
+        }
+
+        let mut compressed = vec![0u8; compressed_size];
+        reader.read_exact(&mut compressed)?;
+        body_len += 8 + compressed_size;
+
+        let start = out.len();
+        out.resize(start + decompressed_size, 0);
+        ZlibDecoder::new(&compressed[..]).read_exact(&mut out[start..])?;
+    }
+
+    if out.len() != total {
+        return Err(Error::new(InvalidData, "bad_cdz_chunk_size"));
+    }
+
+    Ok((out, body_len, blocks))
+}
+
+fn cue_text(data: &[u8]) -> String {
+    let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+    String::from_utf8_lossy(&data[..end]).into_owned()
+}
+
+fn looks_like_cue(data: &[u8]) -> bool {
+    let head: Vec<u8> = data.iter().copied().take(512).filter(|b| *b != 0).collect();
+    let text = String::from_utf8_lossy(&head).to_ascii_uppercase();
+    text.contains("FILE") && text.contains("TRACK")
 }
 
 fn parse_msf(s: &str) -> Option<u32> {
