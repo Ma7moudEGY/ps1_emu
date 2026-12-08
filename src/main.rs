@@ -126,7 +126,7 @@ impl App {
         self.frames += 1;
         self.fps_frames += 1;
         if self.frames % 300 == 0 {
-            self.cpu.dump_pc();
+            // self.cpu.dump_pc();
         }
         if std::env::var_os("PS1_TIMING").is_some() && self.frames % 120 == 0 {
             let elapsed = self.started.elapsed().as_secs_f64();

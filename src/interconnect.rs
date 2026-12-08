@@ -90,7 +90,7 @@ impl Interconnect {
         let abs_addr = map::mask_region(addr);
 
         if let Some(offset) = map::RAM.contains(abs_addr) {
-            return self.ram.load(offset);
+            return self.ram.load(offset & map::RAM_MIRROR_MASK);
         }
         if let Some(offset) = map::BIOS.contains(abs_addr) {
             return self.bios.load(offset);
@@ -147,7 +147,7 @@ impl Interconnect {
         let abs_addr = map::mask_region(addr);
 
         if let Some(offset) = map::RAM.contains(abs_addr) {
-            self.ram.store(offset, val);
+            self.ram.store(offset & map::RAM_MIRROR_MASK, val);
             return;
         }
 
@@ -531,7 +531,7 @@ mod map {
         }
     }
 
-    pub const RAM: Range = Range(0x00000000, 2 * 1024 * 1024);
+    pub const RAM: Range = Range(0x00000000, 8 * 1024 * 1024);
 
     pub const BIOS: Range = Range(0x1fc00000, 512 * 1024);
 
@@ -562,7 +562,10 @@ mod map {
     pub const JOYPAD: Range = Range(0x1f801040, 16);
 
     pub const MDEC: Range = Range(0x1f801820, 8);
+
+    pub const RAM_MIRROR_MASK: u32 = (2 * 1024 * 1024) - 1;
 }
+
 
 #[derive(PartialEq, Eq, Debug)]
 pub enum AccessWidth {
